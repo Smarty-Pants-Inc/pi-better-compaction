@@ -10,8 +10,13 @@
 /** Token budget for retained messages (matches codex-rs RETAINED_MESSAGE_TOKEN_BUDGET). */
 export const RETAINED_MESSAGE_TOKEN_BUDGET = 65_536;
 
-/** Messages larger than this are excluded even if they are of a retained role. */
-const MAX_SINGLE_ITEM_TOKENS = 10_000;
+/**
+ * Default per-item cap: messages larger than this are excluded even if they are of a retained role.
+ * codex-rs uses 10_000; hosts that wrap the first prompt in a large envelope (Paperclip's is ~11k
+ * estimated tokens) would lose their first message, so the default is higher and configurable
+ * (`retainedMessageMaxItemTokens`).
+ */
+export const MAX_SINGLE_ITEM_TOKENS = 32_768;
 
 /** Rough chars-per-token ratio for budget estimation. */
 const CHARS_PER_TOKEN = 4;
@@ -63,11 +68,12 @@ export function isRetainedItem(item: unknown): boolean {
  * messages that fit within the token budget. Items are selected newest-first
  * (reverse order) and returned in their original chronological order.
  *
- * Oversized individual items (> MAX_SINGLE_ITEM_TOKENS) are skipped.
+ * Oversized individual items (> maxItemTokens) are skipped.
  */
 export function buildRetainedMessages(
 	input: readonly unknown[],
 	budget: number = RETAINED_MESSAGE_TOKEN_BUDGET,
+	maxItemTokens: number = MAX_SINGLE_ITEM_TOKENS,
 ): unknown[] {
 	// Filter to retained roles first.
 	const retained: Array<{ index: number; item: unknown; tokens: number }> = [];
@@ -76,7 +82,7 @@ export function buildRetainedMessages(
 		if (!isRetainedItem(item)) continue;
 
 		const tokens = estimateItemTokens(item);
-		if (tokens > MAX_SINGLE_ITEM_TOKENS) continue;
+		if (tokens > maxItemTokens) continue;
 
 		retained.push({ index: i, item, tokens });
 	}

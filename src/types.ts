@@ -1,5 +1,6 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { CompactionEntry, CompactionResult, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { MAX_SINGLE_ITEM_TOKENS } from "./retained-messages";
 
 export const EXTENSION_ID = "pi-better-compaction";
 export const DEFAULT_ARTIFACT_ROOT = "~/.pi/agent/artifacts/pi-better-compaction";
@@ -58,6 +59,11 @@ export type ExtensionConfig = {
 	 * V2 failures automatically fall back to V1.
 	 */
 	compactionVersion: CompactionVersion;
+	/**
+	 * Streaming compaction protocol only: a user/developer/system message estimated above this many tokens is not kept
+	 * beside the compaction blob. Default 32768, so a host's long first prompt envelope is kept.
+	 */
+	retainedMessageMaxItemTokens: number;
 	notifyOnLoad: boolean;
 	debug: boolean;
 	logProviderPayloads: boolean;
@@ -318,6 +324,7 @@ export const DEFAULT_EXTENSION_CONFIG: ExtensionConfig = {
 	compactionThinkingLevel: "off",
 	responsesCompactApis: [...RESPONSES_COMPACT_CAPABLE_APIS],
 	compactionVersion: "v2",
+	retainedMessageMaxItemTokens: MAX_SINGLE_ITEM_TOKENS,
 	notifyOnLoad: false,
 	debug: false,
 	logProviderPayloads: false,
