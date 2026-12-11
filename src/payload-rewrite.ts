@@ -16,10 +16,24 @@ import {
 	type ResponsesInputMessageItem,
 } from "./serializer";
 
+/**
+ * Pi (since its message-anchored tool declarations) can open the input with an
+ * `additional_tools` item that declares the tools of the leading system prompt. It is
+ * prompt-level, like the developer/system messages around it, and is replayed unchanged.
+ */
+export type ResponsesAdditionalToolsItem = {
+	type: "additional_tools";
+	role?: "developer" | "system";
+	tools: unknown[];
+	[key: string]: unknown;
+};
+
+export type ResponsesPreambleItem = ResponsesInputMessageItem | ResponsesAdditionalToolsItem;
+
 export type FreshAuthoritativePreamble = {
 	instructions?: string;
-	leadingInput: ResponsesInputMessageItem[];
-	trailingInput: ResponsesInputMessageItem[];
+	leadingInput: ResponsesPreambleItem[];
+	trailingInput: ResponsesPreambleItem[];
 };
 
 export type SerializedReplaySlice = {
@@ -32,13 +46,13 @@ export type NativeReplaySegments = {
 	boundaryIndex: number;
 	firstKeptEntryIndex: number;
 	instructions?: string;
-	freshPreamble: ResponsesInputMessageItem[];
-	trailingPreamble: ResponsesInputMessageItem[];
+	freshPreamble: ResponsesPreambleItem[];
+	trailingPreamble: ResponsesPreambleItem[];
 	compactionSummary: ResponsesInputItem[];
 	preCompactionKeptWindow: SerializedReplaySlice;
 	compactedWindow: unknown[];
 	postCompactionTail: SerializedReplaySlice;
-	originalPiReplayInput: ResponsesInputItem[];
+	originalPiReplayInput: Array<ResponsesInputItem | ResponsesPreambleItem>;
 	replayInput: unknown[];
 };
 
@@ -229,6 +243,15 @@ function areEquivalentValues(left: unknown, right: unknown): boolean {
 
 // Match pruned output runs by call ID; all other items must stay unchanged. -- PI/gpt-6-astra
 /** @internal — exported for unit testing only */
+/**
+ * Pi replays function calls with `status: "completed"` (pi#12367, OpenAI's own shape); earlier Pi
+ * versions and this extension's serializer omit it. It is bookkeeping, not content, so alignment
+ * ignores it; the replayed tail keeps Pi's actual items unchanged.
+ */
+function withoutReplayStatus(item: unknown): unknown {
+	return isRecord(item) && item.type === "function_call" ? { ...item, status: undefined } : item;
+}
+
 export function alignPrunedInput(actual: readonly unknown[], expected: readonly unknown[]): number[] | undefined {
 	const indices: number[] = [];
 	let actualIndex = 0;
@@ -256,7 +279,7 @@ export function alignPrunedInput(actual: readonly unknown[], expected: readonly 
 			}
 			if (outputs.size > 0) return undefined;
 		} else {
-			if (!areEquivalentValues(actual[actualIndex], item)) return undefined;
+			if (!areEquivalentValues(withoutReplayStatus(actual[actualIndex]), withoutReplayStatus(item))) return undefined;
 			indices.push(expectedIndex++);
 			actualIndex++;
 		}
@@ -304,8 +327,23 @@ function toReplayAgentMessage(entry: SessionEntry): AgentMessage | undefined {
 	return undefined;
 }
 
-function isPromptEnvelopeItem(item: unknown): item is ResponsesInputMessageItem {
-	return isResponsesInputMessageItem(item) && isPreambleRole(item.role);
+function isAdditionalToolsItem(item: unknown): item is ResponsesAdditionalToolsItem {
+	return (
+		isRecord(item) &&
+		item.type === "additional_tools" &&
+		(item.role === undefined || item.role === "developer" || item.role === "system") &&
+		Array.isArray(item.tools)
+	);
+}
+
+function isPromptEnvelopeItem(item: unknown): item is ResponsesPreambleItem {
+	return (isResponsesInputMessageItem(item) && isPreambleRole(item.role)) || isAdditionalToolsItem(item);
+}
+
+function clonePreambleItem(item: ResponsesPreambleItem): ResponsesPreambleItem {
+	return isAdditionalToolsItem(item)
+		? (cloneStructuredValue(item) as ResponsesAdditionalToolsItem)
+		: cloneResponsesInputMessageItem(item);
 }
 
 export function extractFreshAuthoritativePreamble(
@@ -337,10 +375,10 @@ export function extractFreshAuthoritativePreamble(
 
 	return {
 		...(typeof payload.instructions === "string" ? { instructions: payload.instructions } : {}),
-		leadingInput: payload.input.slice(0, leadingBoundary).map((item) => cloneResponsesInputMessageItem(item as ResponsesInputMessageItem)),
+		leadingInput: payload.input.slice(0, leadingBoundary).map((item) => clonePreambleItem(item as ResponsesPreambleItem)),
 		trailingInput: payload.input
 			.slice(trailingBoundary)
-			.map((item) => cloneResponsesInputMessageItem(item as ResponsesInputMessageItem)),
+			.map((item) => clonePreambleItem(item as ResponsesPreambleItem)),
 	};
 }
 
@@ -480,7 +518,7 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 		...preCompactionKeptMessages,
 		...postCompactionTailMessages,
 	]);
-	const originalPiReplayInput: ResponsesInputItem[] = [
+	const originalPiReplayInput: Array<ResponsesInputItem | ResponsesPreambleItem> = [
 		...freshPreamble.leadingInput,
 		...serializedPiHistoryInput,
 		...freshPreamble.trailingInput,

@@ -120,17 +120,15 @@ describe("buildRetainedMessages", () => {
 		expect(result[1]).toEqual(userItem("third"));
 	});
 
-	test("excludes oversized items (>10K tokens)", () => {
-		// 10K tokens ≈ 40K chars. Create an item larger than that.
-		const bigText = "x".repeat(50_000);
-		const input = [
-			userItem(bigText),
-			userItem("small"),
-		];
+	test("excludes items over the per-item cap (default 32768 tokens, configurable)", () => {
+		// 50K chars ≈ 12.5K tokens: kept under the default cap, dropped under a 10K cap (codex-rs's value).
+		const envelope = userItem("x".repeat(50_000));
+		expect(buildRetainedMessages([envelope, userItem("small")], 100_000)).toHaveLength(2);
+		expect(buildRetainedMessages([envelope, userItem("small")], 100_000, 10_000)).toEqual([userItem("small")]);
 
-		const result = buildRetainedMessages(input, 100_000);
-		expect(result).toHaveLength(1);
-		expect(result[0]).toEqual(userItem("small"));
+		// 140K chars ≈ 35K tokens: over the default cap.
+		const result = buildRetainedMessages([userItem("x".repeat(140_000)), userItem("small")], 100_000);
+		expect(result).toEqual([userItem("small")]);
 	});
 
 	test("returns empty array for empty input", () => {

@@ -484,7 +484,7 @@ async function runResponsesV2Compact(
 	}
 
 	// Build compacted window: retained messages + compaction blob.
-	const retainedMessages = buildRetainedMessages(request.input);
+	const retainedMessages = buildRetainedMessages(request.input, undefined, config.retainedMessageMaxItemTokens);
 	const compactedWindow = [...retainedMessages, v2Result.compactionItem];
 
 	let details: NativeCompactionDetails;

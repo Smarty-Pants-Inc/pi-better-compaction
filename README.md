@@ -50,6 +50,7 @@ If the file doesn't exist, all defaults apply. The extension never creates this 
   "compactionThinkingLevel": "off",
   "responsesCompactApis": ["openai-responses", "openai-codex-responses"],
   "allowCompactionContinuityBreak": false,
+  "retainedMessageMaxItemTokens": 32768,
 
   // Debug & logging
   "notifyOnLoad": false,
@@ -71,6 +72,7 @@ If the file doesn't exist, all defaults apply. The extension never creates this 
 | `compactionThinkingLevel` | `string` | `"off"` | Thinking level for the fallback compaction model. One of: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
 | `responsesCompactApis` | `string[]` | `["openai-responses", "openai-codex-responses"]` | Which Responses APIs use native compaction. Can only narrow the built-in set; unknown entries are ignored with a warning. |
 | `allowCompactionContinuityBreak` | `boolean` | `false` | Allow restarting native compaction when the latest session compaction was created by pi's default path (not this extension). Sacrifices opaque-window continuity at that boundary. |
+| `retainedMessageMaxItemTokens` | `number` | `32768` | Streaming compaction protocol only: a user/developer/system message estimated (JSON length / 4) above this many tokens is not kept beside the compaction blob. codex-rs uses 10000; the higher default keeps a host's long first prompt (for example a ~45 KB task envelope). |
 | `notifyOnLoad` | `boolean` | `false` | Show a notification in the TUI when the extension loads. |
 | `debug` | `boolean` | `false` | Write lifecycle and compaction-event debug artifacts. |
 | `logProviderPayloads` | `boolean` | `false` | Write `before_provider_request` payload artifacts. |
