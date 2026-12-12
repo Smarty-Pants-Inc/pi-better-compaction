@@ -70,7 +70,7 @@ cd pi-better-compaction && pi install .
 | `compactionModel` | `string \| null` | `null` | 回退压缩使用的模型（用于非 Responses API，或原生压缩失败时）。格式：`"provider/model-id"`，如 `"openai/gpt-5.1-mini"`。`null` = 由 pi 使用当前对话模型。 |
 | `compactionThinkingLevel` | `string` | `"off"` | 回退压缩模型的思考级别。可选：`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。 |
 | `responsesCompactApis` | `string[]` | `["openai-responses", "openai-codex-responses"]` | 启用原生压缩的 Responses API 列表。只能缩小内置集合，不能添加新值。 |
-| `allowCompactionContinuityBreak` | `boolean` | `false` | 当会话最近一次压缩不是本扩展创建的时，是否允许重新开始原生压缩。会在该边界处牺牲不透明窗口的连续性。 |
+| `allowCompactionContinuityBreak` | `boolean` | `false` | 即使最近一次非原生压缩没有可读摘要，也允许重新开始原生压缩。这可能导致上下文丢失。此选项不允许回放不兼容的原生压缩窗口。 |
 | `notifyOnLoad` | `boolean` | `false` | 扩展加载时在 TUI 中显示通知。 |
 | `debug` | `boolean` | `false` | 写入生命周期和压缩事件的调试文件。 |
 | `logProviderPayloads` | `boolean` | `false` | 写入 `before_provider_request` 请求体调试文件。 |
@@ -102,6 +102,7 @@ pi 触发压缩时（`session_before_compact`）：
 1. **检测到 Responses API** → 执行原生压缩（根据配置选择 V2 或 V1）：
    - **V2**：向 `/responses` 端点发送携带 `compaction_trigger` 的流式请求，API 返回加密压缩 blob。保留的用户/开发者消息 + blob 组成压缩后的上下文。
    - **V1**：POST 到 `/responses/compact`，接收不透明的压缩窗口。
+   - 如果最近一次压缩包含可读的 Pi 或 Anthropic 摘要，原生压缩将使用该摘要和 Pi 仍提供给模型的消息，不会重发已被摘要替代的历史消息或带签名的 Anthropic 压缩块。
    - 成功后，压缩窗口被存储，后续请求通过 `before_provider_request` 钩子回放。
    - 回放要求提供商、API 和模型与创建压缩窗口时一致。如果最近一次压缩只有占位摘要（V2 总是如此，V1 未提取到文本摘要时也如此），选择不兼容的模型会显示警告：该模型只能看到保留的消息，可通过 `/tree` 从第一次不兼容压缩之前的条目创建分支；只回到最近一次压缩之前，可能仍有更早的不透明检查点。当前会话内，每个压缩检查点与模型组合只提醒一次；有可读摘要时不提醒。此警告不比较配置中的基础 URL，避免 OAuth 动态解析端点造成误报。
 

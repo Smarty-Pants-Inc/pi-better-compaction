@@ -71,7 +71,7 @@ If the file doesn't exist, all defaults apply. The extension never creates this 
 | `compactionModel` | `string \| null` | `null` | Model for fallback compaction (non-Responses APIs, or when native compact fails). Format: `"provider/model-id"`, e.g. `"openai/gpt-5.1-mini"`. `null` = let pi use the current chat model. |
 | `compactionThinkingLevel` | `string` | `"off"` | Thinking level for the fallback compaction model. One of: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
 | `responsesCompactApis` | `string[]` | `["openai-responses", "openai-codex-responses"]` | Which Responses APIs use native compaction. Can only narrow the built-in set; unknown entries are ignored with a warning. |
-| `allowCompactionContinuityBreak` | `boolean` | `false` | Allow restarting native compaction when the latest session compaction was created by pi's default path (not this extension). Sacrifices opaque-window continuity at that boundary. |
+| `allowCompactionContinuityBreak` | `boolean` | `false` | Allow restarting native compaction even if the latest non-native compaction has no readable summary. This can lose context. It never permits replay of an incompatible native window. |
 | `retainedMessageMaxItemTokens` | `number` | `32768` | Streaming compaction protocol only: a user/developer/system message estimated (JSON length / 4) above this many tokens is not kept beside the compaction blob. codex-rs uses 10000; the higher default keeps a host's long first prompt (for example a ~45 KB task envelope). |
 | `notifyOnLoad` | `boolean` | `false` | Show a notification in the TUI when the extension loads. |
 | `debug` | `boolean` | `false` | Write lifecycle and compaction-event debug artifacts. |
@@ -104,6 +104,7 @@ When pi triggers compaction (`session_before_compact`):
 1. **Responses API detected** → run native compaction (V2 or V1 per config):
    - **V2**: streams a request with `compaction_trigger` to `/responses`; the API returns an encrypted compaction blob. Retained user/developer messages + blob form the compacted context.
    - **V1**: POSTs to `/responses/compact`; receives an opaque compacted window.
+   - If the latest compaction is a readable Pi or Anthropic summary, native compaction starts from the summary and the messages Pi still shows the model. It does not resend the replaced history or the signed Anthropic block.
    - On success, the compacted window is stored and replayed on subsequent requests via `before_provider_request`.
    - Replay requires the original provider, API and model. If the latest compaction has only the placeholder summary (always V2, or V1 without extracted text), selecting an incompatible model shows a UI warning: only retained messages remain available, and `/tree` can branch from before the first incompatible compaction (branching just before the latest one may leave earlier opaque checkpoints). Warnings are deduplicated per checkpoint and model within the current session; readable summaries do not trigger them. Configured base URLs are not compared for this warning because OAuth can resolve a different endpoint.
 
