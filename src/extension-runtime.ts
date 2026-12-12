@@ -998,6 +998,13 @@ async function handleBeforeProviderRequest(
 			config,
 			ctx,
 		);
+		// Returning undefined sends Pi's original request. A matching opaque
+		// checkpoint has only a placeholder there, not a usable fallback summary.
+		if (!hasPlainSummary(latestNativeCompactionEntry)) {
+			ctx.abort();
+			notifyWarning(ctx, `Request blocked: cannot replay compacted history (${rewrite.reason}).`);
+			return { ...payload, input: [] };
+		}
 		return undefined;
 	}
 

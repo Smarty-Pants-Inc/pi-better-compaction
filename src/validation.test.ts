@@ -12,8 +12,12 @@ import {
 	ANTHROPIC_COMPACTION_STRATEGY,
 	DEFAULT_EXTENSION_CONFIG,
 	NATIVE_COMPACTION_FALLBACK_SUMMARY,
+	NATIVE_COMPACTION_STRATEGY,
+	NATIVE_COMPACTION_STRATEGY_V2,
 	createNativeCompactionDetails,
 	type ExtensionConfig,
+	type NativeCompactionStrategy,
+	type NativeCompactionStrategyV2,
 } from "./types";
 
 type AssistantPhase = "commentary" | "final_answer";
@@ -804,6 +808,108 @@ test("first post-compaction turn rewrites to fresh preamble + opaque compacted w
 		"Old assistant context that should disappear after native replay.",
 	);
 	expect(JSON.stringify(rewritten.input)).not.toContain("The conversation history before this point was compacted");
+});
+
+function sectionUpdateReplay(strategy: NativeCompactionStrategy | NativeCompactionStrategyV2 = NATIVE_COMPACTION_STRATEGY) {
+	const model = { ...defaultModel, compat: { supportsMidConvoSystemMessages: true } };
+	const kept = createUserEntry("kept", "Already compacted");
+	const window = [{ type: "compaction", encrypted_content: "current window" }];
+	const checkpoint = {
+		...createCompactionEntry({ id: "checkpoint", firstKeptEntryId: kept.id, compactedWindow: window }),
+		systemMessage: { role: "system", content: "", sections: { skills: "<skills>original</skills>" }, timestamp: 1 },
+	};
+	checkpoint.details!.strategy = strategy;
+	const skills = "<skills>\n<location>/relocated/example/SKILL.md</location>\n</skills>";
+	const update: TestSessionEntry = {
+		type: "message", id: "update", timestamp: nextTimestamp(),
+		message: { role: "system", content: "", sections: { skills }, timestamp: 2 },
+	};
+	const branch = [
+		kept, checkpoint, createUserEntry("prior", "Prior question"),
+		createAssistantEntry("answer", [createTextBlock("Prior answer", "final_answer")]),
+		update, createUserEntry("fresh", "Continue"),
+	];
+	const payload = () => {
+		const projection = buildSessionContext(
+			branch.map((entry, i) => ({ ...entry, parentId: branch[i - 1]?.id ?? null })) as never,
+		);
+		const input = convertResponsesMessages(
+			model as never, { messages: convertToLlm(projection.messages) } as never, new Set([model.provider]), model.compat,
+		);
+		return { model: model.id, input };
+	};
+	const delta = { role: "developer", content: `Updated system prompt section "skills":\n\n${skills}` };
+	return { model, branch, window, payload, update, delta };
+}
+
+for (const strategy of [NATIVE_COMPACTION_STRATEGY, NATIVE_COMPACTION_STRATEGY_V2]) {
+	test.each(["same", "moved"])(`${strategy}: replay with %s skills path and again next turn`, async (path) => {
+		const { model, branch, window, payload, update, delta } = sectionUpdateReplay(strategy);
+		if (path === "same") branch.splice(branch.indexOf(update), 1);
+		const { beforeProviderRequest } = await loadHookHarness();
+		const ctx = createContext({ branchEntries: branch, model });
+		const replay = async () => {
+			const request = payload();
+			expect(JSON.stringify(request)).toContain(NATIVE_COMPACTION_FALLBACK_SUMMARY);
+			if (path === "moved") expect(request.input[5]).toEqual(delta);
+			const expected = [request.input[0], ...window, ...request.input.slice(3)];
+			const wire = await beforeProviderRequest({ payload: request }, ctx) ?? request;
+			expect(wire).toEqual({ model: model.id, input: expected });
+		};
+		await replay();
+		branch.push(createAssistantEntry("reply", [createTextBlock("Reply", "final_answer")]), createUserEntry("next", "Next turn"));
+		await replay();
+	});
+}
+
+test("a collapsed section update stays in the leading prompt only", async () => {
+	const { model, branch, window, payload } = sectionUpdateReplay();
+	model.compat.supportsMidConvoSystemMessages = false;
+	const { beforeProviderRequest } = await loadHookHarness();
+	const request = payload();
+	expect(JSON.stringify(request.input[0])).toContain("/relocated/example/SKILL.md");
+	const result = await beforeProviderRequest({ payload: request }, createContext({ model, branchEntries: branch }));
+	expect(result).toEqual({ model: model.id, input: [request.input[0], ...window, ...request.input.slice(3)] });
+});
+
+test("a section update cannot authorize a different checkpoint identity", async () => {
+	const { model, branch, payload } = sectionUpdateReplay();
+	const { beforeProviderRequest } = await loadHookHarness();
+	const ctx = createContext({ model, branchEntries: branch, authBaseUrl: "https://other.example.org" });
+	expect(await beforeProviderRequest({ payload: payload() }, ctx)).toBeUndefined();
+});
+
+test("unsafe interior prompts or altered history cannot send an opaque checkpoint or its placeholder", async () => {
+	const { model, branch, payload, update, delta } = sectionUpdateReplay();
+	const { beforeProviderRequest } = await loadHookHarness();
+	const request = payload();
+	const assertBlocked = async (input: unknown[]) => {
+		let aborted = false;
+		const ctx = { ...createContext({ model, branchEntries: branch }), abort: () => { aborted = true; } };
+		const result = await beforeProviderRequest({ payload: { ...request, input } }, ctx);
+		expect(result).toEqual({ model: model.id, input: [] });
+		expect(aborted).toBe(true);
+	};
+	const input = request.input;
+	expect(input[5]).toEqual(delta);
+	// Move the real update inside the replaced window, or to a different tail position.
+	for (const index of [2, 4]) {
+		const shifted = [...input];
+		shifted.splice(index, 0, ...shifted.splice(5, 1));
+		await assertBlocked(shifted);
+	}
+	for (const replacement of [
+		{ role: "developer", content: "Unrelated instructions" },
+		{ ...delta, role: "system" },
+		{ ...delta, content: `${delta.content} extra instructions` },
+		{ ...delta, type: "additional_tools", tools: [] },
+	]) await assertBlocked([...input.slice(0, 5), replacement, ...input.slice(6)]);
+	await assertBlocked([...input.slice(0, -1), { role: "user", content: [{ type: "input_text", text: "Changed" }] }]);
+	// The right text alone is insufficient: it must come from the post-checkpoint branch.
+	branch.splice(branch.indexOf(update), 1);
+	await assertBlocked(input);
+	branch.splice(1, 0, update);
+	await assertBlocked([...input.slice(0, 3), delta, ...input.slice(3, 5), ...input.slice(6)]);
 });
 
 test("trailing provider-authored developer prompts survive native replay in place", async () => {
