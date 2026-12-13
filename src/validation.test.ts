@@ -1520,6 +1520,49 @@ test.each(["pi:private-native-compaction:v1", "pi:native-overflow-eligible:v1"])
 	},
 );
 
+// smarty-dev#25435: a managed native attempt must not become an ordinary
+// cancellation or hand off to the configured summary model on failure.
+test.each(["manual", "threshold"])("%s: managed failure is scoped to the invocation", async reason => {
+	const user = createUserEntry("u", "Keep this instruction");
+	const event = { reason, preparation: { firstKeptEntryId: "u", tokensBefore: 10, messagesToSummarize: [], turnPrefixMessages: [] } };
+	let aborts = 0;
+	const ctx = { ...createContext({ branchEntries: [user] }), abort: () => aborts++ };
+	for (const [v2CompactResult, nativeFailure] of [
+		[{ ok: false, reason: "non-2xx", status: 400 }, "native_refused"],
+		[{ ok: false, reason: "no-compaction-output" }, "invalid_native_result"],
+		[{ ok: true, compactionItem: { type: "compaction", encrypted_content: "opaque" } }, "invalid_native_result"],
+		[{ ok: true, compactionItem: { type: "compaction", id: "cmp", encrypted_content: " " } }, "invalid_native_result"],
+	] as const) {
+		const hooks = await loadHookHarness({ v2CompactResult, config: { compactionModel: "google/gemini-2.5-flash" } });
+		const { signal } = new AbortController();
+		expect(await hooks.sessionBeforeCompact({ ...event, signal }, ctx)).toEqual({ nativeFailure });
+		expect(hooks.v2CompactCalls).toHaveLength(1);
+		expect(hooks.v2CompactCalls[0]).toMatchObject({ signal, maxRetries: 0 });
+		expect(hooks.fallbackCalls).toHaveLength(0);
+	}
+	const hooks = await loadHookHarness();
+	const controller = new AbortController();
+	const failure = { ...ctx, getSystemPrompt: () => { throw new Error("Owner failed"); } };
+	expect(await hooks.sessionBeforeCompact({ ...event, signal: controller.signal }, failure)).toEqual({ nativeFailure: "owner_failed" });
+	const stop = new AbortController();
+	const stopped = { ...ctx, getSystemPrompt: () => { stop.abort(); throw new Error("Stopped"); } };
+	expect(await hooks.sessionBeforeCompact({ ...event, signal: stop.signal }, stopped)).toEqual({ cancel: true });
+	expect(hooks.fallbackCalls).toHaveLength(0);
+	expect(aborts).toBe(0);
+});
+
+test("#25435: an unmanaged Responses provider keeps its ordinary fallback", async () => {
+	const hooks = await loadHookHarness({ v2CompactResult: { ok: false, reason: "non-2xx", status: 400 } });
+	const ctx = createContext({ model: { ...defaultModel, provider: "unmanaged" }, branchEntries: [createUserEntry("u", "Keep this instruction")] });
+	for (const reason of ["threshold", "manual"]) {
+		const event = { reason, signal: new AbortController().signal,
+			preparation: { firstKeptEntryId: "u", tokensBefore: 10, messagesToSummarize: [], turnPrefixMessages: [] } };
+		expect(await hooks.sessionBeforeCompact(event, ctx)).toBeUndefined();
+	}
+	expect(hooks.fallbackCalls).toHaveLength(2);
+	expect(hooks.v2CompactCalls).toHaveLength(2);
+});
+
 test("V2 compacts through the last user, then replays every sibling and its output once", async () => {
 	const { sessionBeforeCompact, beforeProviderRequest, v2CompactCalls } = await loadHookHarness({
 		config: { retainedMessageMaxItemTokens: 100 },
@@ -1597,7 +1640,7 @@ test("no per-model input limit leaves Pi in control of the output budget", async
 test("an interrupted call and its serializer stub stay together in a fitting prefix", async () => {
 	const hooks = await loadHookHarness({
 		config: { retainedMessageMaxItemTokens: 100 },
-		v2CompactResult: { ok: true, compactionItem: { type: "compaction", encrypted_content: "opaque" } },
+		v2CompactResult: { ok: true, compactionItem: { type: "compaction", id: "cmp_interrupted", encrypted_content: "opaque" } },
 	});
 	const model = { ...defaultModel, contextWindow: 3000, maxTokens: 1000 };
 	const branch = [
