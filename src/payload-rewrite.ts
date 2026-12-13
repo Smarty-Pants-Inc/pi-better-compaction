@@ -1,11 +1,6 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Api, Model, OpenAIResponsesCompat } from "@earendil-works/pi-ai";
-import type {
-	BranchSummaryEntry,
-	CustomMessageEntry,
-	SessionEntry,
-	SessionMessageEntry,
-} from "@earendil-works/pi-coding-agent";
+import { buildSessionProjection, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { ResponsesCompatibleRequestPayload } from "./runtime";
 import type { NativeCompactionEntry } from "./types";
 import {
@@ -287,46 +282,6 @@ export function alignPrunedInput(actual: readonly unknown[], expected: readonly 
 	return actualIndex === actual.length ? indices : undefined;
 }
 
-function toBranchSummaryMessage(entry: BranchSummaryEntry): AgentMessage {
-	return {
-		role: "branchSummary",
-		summary: entry.summary,
-		fromId: entry.fromId,
-		timestamp: new Date(entry.timestamp).getTime(),
-	} as AgentMessage;
-}
-
-function toCustomMessage(entry: CustomMessageEntry): AgentMessage {
-	return {
-		role: "custom",
-		customType: entry.customType,
-		content: entry.content,
-		display: entry.display,
-		details: entry.details,
-		timestamp: new Date(entry.timestamp).getTime(),
-	} as AgentMessage;
-}
-
-function toSessionMessage(entry: SessionMessageEntry): AgentMessage {
-	return entry.message;
-}
-
-function toReplayAgentMessage(entry: SessionEntry): AgentMessage | undefined {
-	if (entry.type === "message") {
-		return toSessionMessage(entry);
-	}
-
-	if (entry.type === "custom_message") {
-		return toCustomMessage(entry);
-	}
-
-	if (entry.type === "branch_summary") {
-		return toBranchSummaryMessage(entry);
-	}
-
-	return undefined;
-}
-
 function isAdditionalToolsItem(item: unknown): item is ResponsesAdditionalToolsItem {
 	return (
 		isRecord(item) &&
@@ -383,17 +338,11 @@ export function extractFreshAuthoritativePreamble(
 	};
 }
 
-function collectReplayMessages(entries: readonly SessionEntry[]): AgentMessage[] {
-	const messages: AgentMessage[] = [];
-
-	for (const entry of entries) {
-		const message = toReplayAgentMessage(entry);
-		if (message) {
-			messages.push(message);
-		}
-	}
-
-	return messages;
+function projectReplayBranch(entries: readonly SessionEntry[]) {
+	// getBranch() is already root-to-leaf. Link just this slice for Pi's tree traversal.
+	return buildSessionProjection(entries.map((entry, index) => ({
+		...entry, parentId: entries[index - 1]?.id ?? null,
+	})));
 }
 
 function createCompactionSummaryAgentMessage(entry: NativeCompactionEntry): AgentMessage {
@@ -447,14 +396,14 @@ export function findEntriesStrictlyAfterCompactionBoundary(
 }
 
 export function collectLiveTailMessages(entries: readonly SessionEntry[]): AgentMessage[] {
-	return collectReplayMessages(entries);
+	return projectReplayBranch(entries).messages;
 }
 
 export function serializeLiveTailToResponsesInput<TApi extends Api>(args: {
 	model: Model<TApi>;
 	entries: readonly SessionEntry[];
 }): ResponsesInputItem[] {
-	return serializeMessagesToResponsesInput(args.model, collectReplayMessages(args.entries));
+	return serializeMessagesToResponsesInput(args.model, collectLiveTailMessages(args.entries));
 }
 
 function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
@@ -513,10 +462,17 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 
 	const preCompactionEntries = args.branchEntries.slice(firstKeptEntryIndex, boundaryIndex);
 	const postCompactionEntries = args.branchEntries.slice(boundaryIndex + 1);
-	// Pi folds earlier system messages into the checkpoint, even in the kept range.
-	const preCompactionKeptMessages = collectReplayMessages(preCompactionEntries)
-		.filter((message) => message.role !== "system");
-	const postCompactionTailMessages = collectReplayMessages(postCompactionEntries);
+	// Project both windows together: a context_edit in the tail can target a kept
+	// entry. Split by source, not message count, since an omitted entry emits nothing.
+	const projected = projectReplayBranch(args.branchEntries.slice(firstKeptEntryIndex));
+	const tailIds = new Set(postCompactionEntries.map((entry) => entry.id));
+	const preCompactionKeptMessages: AgentMessage[] = [];
+	const postCompactionTailMessages: AgentMessage[] = [];
+	for (const { sourceEntry, messages } of projected.entries) {
+		if (sourceEntry.type === "compaction") continue; // The checkpoint summary is required separately.
+		const target = tailIds.has(sourceEntry.id) ? postCompactionTailMessages : preCompactionKeptMessages;
+		target.push(...messages);
+	}
 	const compactionSummaryMessage = createCompactionSummaryAgentMessage(args.compactionEntry);
 	const history = [compactionSummaryMessage, ...preCompactionKeptMessages, ...postCompactionTailMessages];
 	const projectHistory = (matchLegacyThinking = false) => {

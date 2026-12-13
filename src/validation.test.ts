@@ -45,7 +45,9 @@ type TestModel = {
 };
 
 type TestSessionEntry = {
-	type: "message" | "compaction";
+	type: "message" | "compaction" | "context_edit";
+	targetId?: string;
+	replacement?: { content: string } | null;
 	id: string;
 	timestamp: string;
 	message?: Record<string, unknown>;
@@ -931,6 +933,57 @@ for (const strategy of [NATIVE_COMPACTION_STRATEGY, NATIVE_COMPACTION_STRATEGY_V
 		await replay();
 	});
 }
+
+test("native replay honors Pi's omission of a truncated reply without accepting altered history", async () => {
+	const kept = createUserEntry("kept", "Original question");
+	const cut = createAssistantEntry("cut", [createTextBlock("Partial answer", "final_answer")], defaultModel, "length");
+	const omit: TestSessionEntry = {
+		type: "context_edit", id: "omit", timestamp: nextTimestamp(), targetId: cut.id, replacement: null,
+	};
+	const compactedWindow = [{ type: "compaction", encrypted_content: "current window" }];
+	const checkpoint = createCompactionEntry({ id: "checkpoint", firstKeptEntryId: kept.id, compactedWindow });
+	checkpoint.details!.strategy = NATIVE_COMPACTION_STRATEGY_V2;
+	const branch = [kept, cut, omit, checkpoint];
+	const { beforeProviderRequest } = await loadHookHarness();
+	let aborts = 0;
+	const ctx = { ...createContext({ branchEntries: branch }), abort: () => { aborts++; } };
+	const piInput = () => piResponsesInput(buildSessionContext(
+		branch.map((entry, i) => ({ ...entry, parentId: branch[i - 1]?.id ?? null })) as never,
+	).messages as never);
+	const replay = (input: unknown[]) => beforeProviderRequest({ payload: { model: defaultModel.id, input } }, ctx);
+
+	const retry = piInput();
+	expect(retry).toHaveLength(2); // Checkpoint summary and kept question, not the partial answer.
+	expect(await replay(retry)).toEqual({ model: defaultModel.id, input: compactedWindow });
+	branch.push(createUserEntry("next", "Continue"));
+	const next = piInput();
+	expect(await replay(next)).toEqual({ model: defaultModel.id, input: [...compactedWindow, next.at(-1)] });
+	expect(aborts).toBe(0);
+
+	const blocked = { model: defaultModel.id, input: [] };
+	expect(await replay(next.slice(1))).toEqual(blocked);
+	expect(await replay([next[0], { role: "user", content: [{ type: "input_text", text: "Changed" }] }, next[2]])).toEqual(blocked);
+	branch.splice(branch.indexOf(omit), 1);
+	expect(await replay(next)).toEqual(blocked); // A length stop alone is not permission to omit it.
+	expect(aborts).toBe(3);
+});
+
+test("edits after a checkpoint apply to both kept history and the live tail", async () => {
+	const { model, branch, window, payload } = sectionUpdateReplay();
+	branch.push(
+		{ type: "context_edit", id: "hide", timestamp: nextTimestamp(), targetId: "kept", replacement: null },
+		{ type: "context_edit", id: "replace", timestamp: nextTimestamp(), targetId: "answer", replacement: { content: "Revised answer" } },
+	);
+	const request = payload();
+	expect(JSON.stringify(request)).not.toMatch(/Already compacted|Prior answer/);
+	expect(JSON.stringify(request)).toContain("Revised answer");
+	const { beforeProviderRequest } = await loadHookHarness();
+	let aborted = false;
+	const ctx = { ...createContext({ model, branchEntries: branch }), abort: () => { aborted = true; } };
+	const replay = await beforeProviderRequest({ payload: request }, ctx);
+	expect(aborted).toBe(false);
+	expect(replay).toEqual({ model: model.id, input: [request.input[0], ...window, ...request.input.slice(2)] });
+});
 
 test("native replay validates the installed Pi projection and preserves its exact live tail", async () => {
 	const { model, branch, window, payload } = sectionUpdateReplay();
