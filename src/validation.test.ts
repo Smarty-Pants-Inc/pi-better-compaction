@@ -389,6 +389,71 @@ afterEach(() => {
 	clearRequestContextCache();
 });
 
+function piResponsesInput(messages: Record<string, unknown>[]) {
+	return convertResponsesMessages(
+		defaultModel as never, { messages: convertToLlm(messages as never) } as never, new Set([defaultModel.provider]),
+	);
+}
+
+const reasoning = { type: "reasoning", id: "rs_current", summary: [] };
+
+test.each(["", "Current explanation"])("same-model signed thinking replays only its reasoning item (%s)", async (thinking) => {
+	const answer = createAssistantEntry("answer", [
+		{ type: "thinking", thinking, thinkingSignature: JSON.stringify(reasoning) },
+		createTextBlock("Answer", "final_answer", "msg_current"),
+	]);
+	const messages = [toReplayMessage(answer)];
+	const input = await serializeResponsesInput(defaultModel, messages);
+	expect(input).toEqual(piResponsesInput(messages));
+	expect(input[0]).toEqual(reasoning);
+	expect(input).toHaveLength(2);
+});
+
+test("unsigned same-model thinking is not output and does not advance text or message ids", async () => {
+	const thinking = { type: "thinking", thinking: "Unsigned" } as const;
+	const messages = [
+		{ role: "system", content: "Instructions", timestamp: 0 },
+		{ role: "user", content: [], timestamp: 1 },
+		toReplayMessage(createAssistantEntry("empty", [thinking])),
+		toReplayMessage(createAssistantEntry("answer", [thinking, createTextBlock("Answer")])),
+	];
+	const input = await serializeResponsesInput(defaultModel, messages);
+	// Compact carries the leading system prompt separately as instructions.
+	expect(input).toEqual(piResponsesInput(messages).slice(1));
+	expect(input).toMatchObject([{ id: "msg_pi_0" }]);
+});
+
+test("same-model text ids count signed and unsigned blocks, including on the next native replay", async () => {
+	const kept = createUserEntry("kept", "Question");
+	const answer = createAssistantEntry("answer", [
+		createTextBlock("First"), createTextBlock("Second", "commentary", "msg_second"), createTextBlock("Third"),
+	]);
+	const messages = [kept, answer].map(toReplayMessage);
+	const input = await serializeResponsesInput(defaultModel, messages);
+	expect(input).toEqual(piResponsesInput(messages));
+	expect(input.slice(1)).toMatchObject([{ id: "msg_pi_1" }, { id: "msg_second", phase: "commentary" }, { id: "msg_pi_1_2" }]);
+
+	const compactedWindow = [{ type: "compaction", encrypted_content: "window" }];
+	const checkpoint = createCompactionEntry({ id: "checkpoint", firstKeptEntryId: kept.id, compactedWindow });
+	const next = createUserEntry("next", "Next");
+	const branchEntries = [kept, answer, checkpoint, next];
+	const payload = { model: defaultModel.id, input: piResponsesInput([
+		createCompactionSummaryMessage(checkpoint), ...messages, toReplayMessage(next),
+	]) };
+	const { beforeProviderRequest } = await loadHookHarness();
+	const replay = await beforeProviderRequest({ payload }, createContext({ branchEntries }));
+	expect(replay).toEqual({ model: defaultModel.id, input: [...compactedWindow, payload.input.at(-1)] });
+});
+
+test("same-model long and legacy text signatures use Pi's id rules", async () => {
+	const answer = createAssistantEntry("answer", [
+		createTextBlock("Long", "final_answer", "m".repeat(65)),
+		{ ...createTextBlock("Legacy"), textSignature: "{legacy" },
+	]);
+	const messages = [toReplayMessage(answer)];
+	expect(await serializeResponsesInput(defaultModel, messages)).toEqual(piResponsesInput(messages));
+});
+
 test("manual /compact preserves tool/result ordering + assistant phases and persists the native window", async () => {
 	const compactedWindow = [
 		{ type: "message", role: "assistant", status: "completed", id: "cmp_1", phase: "commentary", content: [] },
@@ -611,9 +676,7 @@ for (const compactionVersion of ["v1", "v2"] as const) {
 		);
 		const ctx = { ...createContext(), sessionManager: { getBranch: () => branch, buildSessionProjection } };
 		// Compare to Pi's own conversion, not the serializer under test.
-		const piInput = () => convertResponsesMessages(
-			defaultModel as never, { messages: convertToLlm(buildSessionProjection().messages) } as never, new Set([defaultModel.provider]),
-		);
+		const piInput = () => piResponsesInput(buildSessionProjection().messages as never);
 		const compact = (previousSummary: string) => hooks.sessionBeforeCompact({
 			signal: new AbortController().signal,
 			preparation: {
@@ -625,8 +688,15 @@ for (const compactionVersion of ["v1", "v2"] as const) {
 		const result = await compact(summary) as { compaction: TestSessionEntry };
 		expect(calls).toHaveLength(1);
 		expect(hooks.fallbackCalls).toHaveLength(0);
-		expect(inputAt(0)).toEqual(piInput());
-		expect(JSON.stringify(inputAt(0))).not.toMatch(/Already summarized|foreign/);
+		// Older Pi versions turn foreign thinking into text. Compare compact against
+		// the answer-only control, but replay against the unmodified Pi payload below.
+		const control = buildSessionProjection().messages.map((message) =>
+			message.role === "assistant" && message.model === priorModel.id
+				? { ...message, content: message.content.filter((block) => block.type !== "thinking") }
+				: message,
+		);
+		expect(inputAt(0)).toEqual(piResponsesInput(control as never));
+		expect(JSON.stringify(inputAt(0))).not.toMatch(/Already summarized|foreign|Visible explanation/);
 		const stored = JSON.parse(JSON.stringify(result.compaction));
 		expect(stored.details.compactedWindow.at(-1)).toEqual(item);
 		branch.push({ ...stored, type: "compaction", id: "new", timestamp: nextTimestamp() }, createUserEntry("next", "Next turn"));
@@ -861,6 +931,28 @@ for (const strategy of [NATIVE_COMPACTION_STRATEGY, NATIVE_COMPACTION_STRATEGY_V
 		await replay();
 	});
 }
+
+test("native replay validates the installed Pi projection and preserves its exact live tail", async () => {
+	const { model, branch, window, payload } = sectionUpdateReplay();
+	branch[3] = createAssistantEntry("answer", [
+		{ type: "thinking", thinking: "Foreign explanation", thinkingSignature: JSON.stringify(reasoning) },
+		createTextBlock("Visible answer", "final_answer", "msg_foreign"),
+	], { ...model, id: "other" });
+	const { beforeProviderRequest } = await loadHookHarness();
+	let aborted = false;
+	const ctx = { ...createContext({ model, branchEntries: branch }), abort: () => { aborted = true; } };
+	const request = payload();
+	const replay = await beforeProviderRequest({ payload: request }, ctx);
+	expect(aborted).toBe(false);
+	// The live tail belongs to Pi. Older peers include a synthetic explanation
+	// here, newer ones omit it; neither shape should be rewritten by compact.
+	expect(replay).toEqual({ model: model.id, input: [request.input[0], ...window, ...request.input.slice(3)] });
+	expect(JSON.stringify(replay)).not.toMatch(/rs_current|msg_foreign/);
+	const altered = [...request.input];
+	altered[4] = { ...altered[4], id: "msg_altered" };
+	expect(await beforeProviderRequest({ payload: { ...request, input: altered } }, ctx)).toEqual({ model: model.id, input: [] });
+	expect(aborted).toBe(true);
+});
 
 test("a collapsed section update stays in the leading prompt only", async () => {
 	const { model, branch, window, payload } = sectionUpdateReplay();

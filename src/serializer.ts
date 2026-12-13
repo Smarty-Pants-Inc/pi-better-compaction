@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { renderSystemMessageUpdate } from "@earendil-works/pi-ai";
 import { compact, convertToLlm } from "@earendil-works/pi-coding-agent";
@@ -31,8 +30,8 @@ type CompactionPreparation = Parameters<typeof compact>[0];
  * - we target OpenAI Responses-compatible requests, including retained text from other models
  * - we only need Pi's current supported message semantics (assistant phase,
  *   reasoning signatures, tool call/result pairing, image blocks)
- * - Pi's shared Responses converter is not publicly exported, so importing it
- *   would require a brittle install-path-specific wrapper
+ * - Pi's extension loader aliases the pi-ai root, not the converter or hash
+ *   subpaths. Those are available to parity tests but not to a standalone extension.
  *
  * The helpers below intentionally mirror Pi's same-model Responses serialization
  * rules closely so later tasks can compare their output against captured
@@ -119,6 +118,8 @@ export type SerializeResponsesMessagesOptions = {
 	includeInstructionsInInput?: boolean;
 	/** Replay only: emit and index the developer items backed by persisted section patches. */
 	sectionUpdates?: Map<number, ResponsesInputMessageItem>;
+	/** Parity comparison only: match older Pi's readable foreign thinking items. */
+	matchLegacyThinking?: boolean;
 };
 
 export type ResponsesParityReport = {
@@ -196,19 +197,18 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 	for (const message of transformedMessages) {
 		if (message.role === "user") {
 			const item = serializeUserMessage(message, model);
-			if (item) {
-				input.push(item);
-			}
-			messageIndex++;
+			if (item) input.push(item);
+			// Pi skips empty arrays, but still counts images downgraded to placeholders.
+			if (typeof message.content === "string" || message.content.length > 0) messageIndex++;
 			continue;
 		}
 
 		if (message.role === "assistant") {
-			const items = serializeAssistantMessage(model, message, messageIndex);
+			const items = serializeAssistantMessage(model, message, messageIndex, options.matchLegacyThinking);
 			if (items.length > 0) {
 				input.push(...items);
+				messageIndex++;
 			}
-			messageIndex++;
 			continue;
 		}
 
@@ -224,8 +224,8 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 			const item = { role: "developer", content: sanitizeSurrogates(renderSystemMessageUpdate(message)) } as const;
 			options.sectionUpdates.set(input.length, item);
 			input.push(item);
+			messageIndex++;
 		}
-		messageIndex++;
 	}
 
 	return input;
@@ -388,30 +388,28 @@ function serializeAssistantMessage(
 	model: Model<Api>,
 	message: AssistantMessage,
 	messageIndex: number,
+	matchLegacyThinking = false,
 ): ResponsesInputItem[] {
 	const items: ResponsesInputItem[] = [];
 	const sameModel = message.provider === model.provider && message.api === model.api && message.model === model.id;
 	let textIndex = 0;
 
 	for (const block of message.content) {
-		if (sameModel && block.type === "thinking") {
-			const reasoningItem = parseReasoningItem(block);
-			if (reasoningItem) {
-				items.push(reasoningItem);
+		if (block.type === "thinking") {
+			if (sameModel) {
+				const reasoningItem = parseReasoningItem(block);
+				if (reasoningItem) items.push(reasoningItem);
+				continue;
 			}
-			continue;
+			// Never include foreign thinking in compact requests. Older Pi payloads
+			// contain it as text; only reproduce it for exact input comparison.
+			if (!matchLegacyThinking || block.redacted || !block.thinking?.trim()) continue;
 		}
 
 		if (block.type === "text" || block.type === "thinking") {
-			// Match Pi after a model switch: only visible text survives, never
-			// another model's signatures. Replay alignment also needs Pi's text IDs.
-			if (block.type === "thinking" && (block.redacted || !block.thinking?.trim())) continue;
 			const text = block.type === "text" ? block.text : block.thinking;
 			const signature = sameModel && block.type === "text" ? parseTextSignature(block.textSignature) : undefined;
-			const id = sameModel
-				? normalizeAssistantMessageId(signature?.id, messageIndex)
-				: `msg_pi_${messageIndex}${textIndex ? `_${textIndex}` : ""}`;
-			textIndex++;
+			const id = normalizeAssistantMessageId(signature?.id, messageIndex, textIndex++);
 			items.push({
 				type: "message",
 				role: "assistant",
@@ -524,43 +522,35 @@ function parseTextSignature(signature: string | undefined): ParsedTextSignature 
 		return undefined;
 	}
 
-	if (!signature.startsWith("{")) {
-		return { id: signature };
-	}
-
-	try {
-		const parsed = JSON.parse(signature);
-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-			return undefined;
+	if (signature.startsWith("{")) {
+		try {
+			const parsed = JSON.parse(signature);
+			if (parsed.v === 1 && typeof parsed.id === "string") {
+				const { id, phase } = parsed;
+				return { id, phase: phase === "commentary" || phase === "final_answer" ? phase : undefined };
+			}
+		} catch {
+			// Pi treats unrecognized signatures as legacy plain-string ids.
 		}
-
-		const record = parsed as Record<string, unknown>;
-		if (record.v !== 1 || typeof record.id !== "string") {
-			return undefined;
-		}
-
-		return {
-			id: record.id,
-			phase:
-				record.phase === "commentary" || record.phase === "final_answer"
-					? record.phase
-					: undefined,
-		};
-	} catch {
-		return undefined;
 	}
+	return { id: signature };
 }
 
-function normalizeAssistantMessageId(id: string | undefined, messageIndex: number): string {
-	if (!id) {
-		return `msg_${messageIndex}`;
-	}
+function normalizeAssistantMessageId(id: string | undefined, messageIndex: number, textIndex: number): string {
+	if (!id) return `msg_pi_${messageIndex}${textIndex ? `_${textIndex}` : ""}`;
+	if (id.length <= 64) return id;
 
-	if (id.length <= 64) {
-		return id;
+	// Mirror pi-ai/utils/hash shortHash for overlong Responses ids.
+	let h1 = 0xdeadbeef;
+	let h2 = 0x41c6ce57;
+	for (let i = 0; i < id.length; i++) {
+		const ch = id.charCodeAt(i);
+		h1 = Math.imul(h1 ^ ch, 2654435761);
+		h2 = Math.imul(h2 ^ ch, 1597334677);
 	}
-
-	return `msg_${createHash("sha1").update(id).digest("hex").slice(0, 12)}`;
+	h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+	h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+	return `msg_${(h2 >>> 0).toString(36)}${(h1 >>> 0).toString(36)}`;
 }
 
 function isToolCallBlock(block: AssistantMessage["content"][number]): block is ToolCall {
