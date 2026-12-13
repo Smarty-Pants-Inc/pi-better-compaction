@@ -63,8 +63,8 @@ export function isAffinityRetired(entries: readonly SessionEntry[], compactionEn
 	);
 }
 
-export function hasPlainSummary(entry: NativeCompactionEntry): boolean {
-	const summary = entry.summary?.trim();
+export function hasPlainSummary(entry: CompactionEntry): boolean {
+	const summary = typeof entry.summary === "string" && entry.summary.trim();
 	return !!summary && summary !== NATIVE_COMPACTION_FALLBACK_SUMMARY;
 }
 

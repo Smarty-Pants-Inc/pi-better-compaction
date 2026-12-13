@@ -26,7 +26,7 @@ type CompactionPreparation = Parameters<typeof compact>[0];
  * Decision for T4: keep a narrow local serializer instead of importing Pi internals.
  *
  * Why this is sufficient for v1:
- * - we only target same-model OpenAI Responses-compatible requests
+ * - we target OpenAI Responses-compatible requests, including retained text from other models
  * - we only need Pi's current supported message semantics (assistant phase,
  *   reasoning signatures, tool call/result pairing, image blocks)
  * - Pi's shared Responses converter is not publicly exported, so importing it
@@ -191,7 +191,7 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 		}
 
 		if (message.role === "assistant") {
-			const items = serializeAssistantMessage(message, messageIndex);
+			const items = serializeAssistantMessage(model, message, messageIndex);
 			if (items.length > 0) {
 				input.push(...items);
 			}
@@ -282,21 +282,8 @@ function transformMessagesForResponses(messages: Message[]): Message[] {
 				continue;
 			}
 
-			const normalizedContent = message.content.flatMap((block): AssistantMessage["content"] => {
-				if (block.type !== "thinking") {
-					return [block];
-				}
-
-				return block.thinkingSignature ? [block] : [];
-			});
-
-			const normalizedAssistantMessage: AssistantMessage = {
-				...message,
-				content: normalizedContent,
-			};
-			transformed.push(normalizedAssistantMessage);
-
-			const toolCalls = normalizedContent.filter(isToolCallBlock);
+			transformed.push(message);
+			const toolCalls = message.content.filter(isToolCallBlock);
 			if (toolCalls.length > 0) {
 				pendingToolCalls = toolCalls;
 				existingToolResultIds = new Set<string>();
@@ -382,11 +369,17 @@ function serializeUserContentItem<TApi extends Api>(
 	];
 }
 
-function serializeAssistantMessage(message: AssistantMessage, messageIndex: number): ResponsesInputItem[] {
+function serializeAssistantMessage(
+	model: Model<Api>,
+	message: AssistantMessage,
+	messageIndex: number,
+): ResponsesInputItem[] {
 	const items: ResponsesInputItem[] = [];
+	const sameModel = message.provider === model.provider && message.api === model.api && message.model === model.id;
+	let textIndex = 0;
 
 	for (const block of message.content) {
-		if (block.type === "thinking") {
+		if (sameModel && block.type === "thinking") {
 			const reasoningItem = parseReasoningItem(block);
 			if (reasoningItem) {
 				items.push(reasoningItem);
@@ -394,14 +387,22 @@ function serializeAssistantMessage(message: AssistantMessage, messageIndex: numb
 			continue;
 		}
 
-		if (block.type === "text") {
-			const signature = parseTextSignature(block.textSignature);
+		if (block.type === "text" || block.type === "thinking") {
+			// Match Pi after a model switch: only visible text survives, never
+			// another model's signatures. Replay alignment also needs Pi's text IDs.
+			if (block.type === "thinking" && (block.redacted || !block.thinking?.trim())) continue;
+			const text = block.type === "text" ? block.text : block.thinking;
+			const signature = sameModel && block.type === "text" ? parseTextSignature(block.textSignature) : undefined;
+			const id = sameModel
+				? normalizeAssistantMessageId(signature?.id, messageIndex)
+				: `msg_pi_${messageIndex}${textIndex ? `_${textIndex}` : ""}`;
+			textIndex++;
 			items.push({
 				type: "message",
 				role: "assistant",
-				content: [{ type: "output_text", text: sanitizeSurrogates(block.text), annotations: [] }],
+				content: [{ type: "output_text", text: sanitizeSurrogates(text), annotations: [] }],
 				status: "completed",
-				id: normalizeAssistantMessageId(signature?.id, messageIndex),
+				id,
 				phase: signature?.phase,
 			});
 			continue;
@@ -410,8 +411,8 @@ function serializeAssistantMessage(message: AssistantMessage, messageIndex: numb
 		const [callId, rawItemId] = block.id.split("|");
 		items.push({
 			type: "function_call",
-			// Item IDs belong to a Responses type; ctc_* cannot identify a function_call.
-			id: rawItemId?.startsWith("fc_") ? rawItemId : undefined,
+			// Item IDs are specific to the model and item type (ctc_* is not a function_call).
+			id: sameModel && rawItemId?.startsWith("fc_") ? rawItemId : undefined,
 			call_id: callId,
 			name: block.name,
 			arguments: JSON.stringify(block.arguments),

@@ -1,5 +1,6 @@
 import type {
 	BeforeProviderRequestEvent,
+	CompactionEntry,
 	CompactionResult,
 	ExtensionAPI,
 	ExtensionContext,
@@ -28,6 +29,7 @@ import {
 	buildAffinitySafePayload,
 	COMPACTION_AFFINITY_RETIRED_ENTRY,
 	canUseAffinityPlainSummary,
+	hasPlainSummary,
 	isAffinityRebuildComplete,
 	isAffinityRetired,
 	isCompactionAffinityMissing,
@@ -221,6 +223,13 @@ function buildCompactionInstructions(systemPrompt: string, customInstructions?: 
 	return `${systemPrompt}\n\nAdditional compaction guidance:\n${guidance}`;
 }
 
+// Pi already presents these summaries as text. Compact its projection, not the
+// replaced transcript, an older matching window or a foreign signed block.
+function canCompactFromSummary(entry: CompactionEntry | undefined): boolean {
+	return !!entry && hasPlainSummary(entry) &&
+		(!isNativeCompactionEntry(entry) || entry.details.strategy === ANTHROPIC_COMPACTION_STRATEGY);
+}
+
 async function runResponsesV1Compact(
 	event: SessionBeforeCompactEvent,
 	ctx: ExtensionContext,
@@ -260,6 +269,7 @@ async function runResponsesV1Compact(
 		latestNativeCompaction.reason === "no-compaction" ||
 		// The gateway cannot use the retired signed item; recompact from the branch transcript it summarized.
 		latestNativeCompaction.reason === "affinity-retired" ||
+		canCompactFromSummary(latestNativeCompaction.latestCompaction) ||
 		(latestNativeCompaction.reason === "latest-compaction-not-native" &&
 			config.allowCompactionContinuityBreak)
 	) {
@@ -423,6 +433,7 @@ async function runResponsesV2Compact(
 		latestNativeCompaction.reason === "no-compaction" ||
 		// The gateway cannot use the retired signed item; recompact from the branch transcript it summarized.
 		latestNativeCompaction.reason === "affinity-retired" ||
+		canCompactFromSummary(latestNativeCompaction.latestCompaction) ||
 		(latestNativeCompaction.reason === "latest-compaction-not-native" &&
 			config.allowCompactionContinuityBreak)
 	) {

@@ -1,4 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
+import type { ThinkingContent } from "@earendil-works/pi-ai";
+import { convertResponsesMessages } from "@earendil-works/pi-ai/api/openai-responses-shared";
+import { buildSessionContext, convertToLlm } from "@earendil-works/pi-coding-agent";
 import { registerExtensionRuntime } from "./extension-runtime";
 import { clearRequestContextCache } from "./request-context-cache";
 import {
@@ -6,6 +9,7 @@ import {
 	serializeMessagesToResponsesInput,
 } from "./serializer";
 import {
+	ANTHROPIC_COMPACTION_STRATEGY,
 	DEFAULT_EXTENSION_CONFIG,
 	NATIVE_COMPACTION_FALLBACK_SUMMARY,
 	createNativeCompactionDetails,
@@ -127,7 +131,7 @@ function createUserEntry(id: string, text: string): TestSessionEntry {
 
 function createAssistantEntry(
 	id: string,
-	blocks: Array<TextBlock | ToolCallBlock>,
+	blocks: Array<TextBlock | ToolCallBlock | ThinkingContent>,
 	model: TestModel = defaultModel,
 	stopReason: string = "stop",
 ): TestSessionEntry {
@@ -561,15 +565,103 @@ test("repeated native compaction reuses the latest stored compacted window inste
 	expect(JSON.stringify(compactRequest.input)).not.toContain("Original context before native compaction.");
 });
 
-test("session_before_compact falls through to the configured-model fallback when the latest compaction is not native", async () => {
-	const { sessionBeforeCompact, compactCalls, fallbackCalls } = await loadHookHarness();
+for (const compactionVersion of ["v1", "v2"] as const) {
+	test.each(["Pi", "Anthropic"])(`${compactionVersion}: compact the visible %s summary and replay the new window`, async (source) => {
+		const item = { type: "compaction", id: "new", encrypted_content: "current window" };
+		const hooks = await loadHookHarness({
+			config: { compactionVersion },
+			compactResult: { ok: true, compactedWindow: [item] },
+			v2CompactResult: { ok: true, compactionItem: item },
+		});
+		const calls = compactionVersion === "v1" ? hooks.compactCalls : hooks.v2CompactCalls;
+		const inputAt = (index: number) => (calls[index].request as { input: unknown[] }).input;
+		const replaced = createUserEntry("old", "Already summarized");
+		const kept = createUserEntry("kept", "Retained question");
+		const priorModel = source === "Pi"
+			? { ...defaultModel, id: "other" }
+			: { ...defaultModel, provider: "anthropic", api: "anthropic-messages", id: "previous", baseUrl: "https://example.org" };
+		const answer = createAssistantEntry("answer", [
+			{
+				type: "thinking", redacted: true, thinking: "",
+				thinkingSignature: JSON.stringify({ type: "reasoning", encrypted_content: "foreign" }),
+			},
+			{ type: "thinking", thinking: "Visible explanation" },
+			createTextBlock("Retained answer", "final_answer", "foreign"),
+		], priorModel);
+		const summary = "Plain summary";
+		const previous: TestSessionEntry = {
+			type: "compaction", id: "previous", timestamp: nextTimestamp(), summary, firstKeptEntryId: kept.id, tokensBefore: 500,
+			details: source === "Pi" ? undefined : createNativeCompactionDetails({
+				...priorModel, model: priorModel.id,
+				compactedWindow: [{ type: "compaction", content: summary, signature: "foreign" }],
+			}, ANTHROPIC_COMPACTION_STRATEGY),
+		};
+		const fresh = createUserEntry("fresh", "Follow up");
+		const current = createAssistantEntry("current", [
+			{ type: "thinking", thinking: "", thinkingSignature: JSON.stringify({ type: "reasoning", encrypted_content: "current" }) },
+			createTextBlock("Current answer", "final_answer", "msg_current"),
+		]);
+		const branch = [replaced, kept, answer, previous, fresh, current];
+		const buildSessionProjection = () => buildSessionContext(
+			branch.map((entry, i) => ({ ...entry, parentId: branch[i - 1]?.id ?? null })) as never,
+		);
+		const ctx = { ...createContext(), sessionManager: { getBranch: () => branch, buildSessionProjection } };
+		// Compare to Pi's own conversion, not the serializer under test.
+		const piInput = () => convertResponsesMessages(
+			defaultModel as never, { messages: convertToLlm(buildSessionProjection().messages) } as never, new Set([defaultModel.provider]),
+		);
+		const compact = (previousSummary: string) => hooks.sessionBeforeCompact({
+			signal: new AbortController().signal,
+			preparation: {
+				tokensBefore: 800, firstKeptEntryId: kept.id, previousSummary,
+				messagesToSummarize: [], turnPrefixMessages: [],
+			},
+		}, ctx);
+
+		const result = await compact(summary) as { compaction: TestSessionEntry };
+		expect(calls).toHaveLength(1);
+		expect(hooks.fallbackCalls).toHaveLength(0);
+		expect(inputAt(0)).toEqual(piInput());
+		expect(JSON.stringify(inputAt(0))).not.toMatch(/Already summarized|foreign/);
+		const stored = JSON.parse(JSON.stringify(result.compaction));
+		expect(stored.details.compactedWindow.at(-1)).toEqual(item);
+		branch.push({ ...stored, type: "compaction", id: "new", timestamp: nextTimestamp() }, createUserEntry("next", "Next turn"));
+		const payload = { model: defaultModel.id, input: piInput() };
+		const replay = await hooks.beforeProviderRequest({ payload }, ctx) as { input: unknown[] };
+		const expected = [...stored.details.compactedWindow, payload.input.at(-1)];
+		expect(replay.input).toEqual(expected);
+		await compact(stored.summary);
+		expect(inputAt(1)).toEqual(expected);
+	});
+
+	test(`${compactionVersion}: a foreign placeholder still uses fallback even with continuity breaks enabled`, async () => {
+		const hooks = await loadHookHarness({ config: { compactionVersion, allowCompactionContinuityBreak: true } });
+		const kept = createUserEntry("kept", "Retained question");
+		const previous = createCompactionEntry({
+			id: "previous", firstKeptEntryId: kept.id, model: { ...defaultModel, id: "other" },
+			compactedWindow: [{ type: "compaction", encrypted_content: "foreign" }],
+		});
+		await hooks.sessionBeforeCompact({
+			signal: new AbortController().signal,
+			preparation: {
+				tokensBefore: 800, firstKeptEntryId: kept.id, previousSummary: previous.summary,
+				messagesToSummarize: [], turnPrefixMessages: [],
+			},
+		}, createContext({ branchEntries: [kept, previous] }));
+		expect([...hooks.compactCalls, ...hooks.v2CompactCalls]).toHaveLength(0);
+		expect(hooks.fallbackCalls).toHaveLength(1);
+	});
+}
+
+test("session_before_compact falls through to the configured-model fallback for a blank Pi summary", async () => {
+	const { sessionBeforeCompact, compactCalls, v2CompactCalls, fallbackCalls } = await loadHookHarness();
 	const model = { ...defaultModel };
 	const olderUser = createUserEntry("older_non_native_user", "Context from before a non-native compaction.");
 	const nonNativeCompaction: TestSessionEntry = {
 		type: "compaction",
 		id: "non_native_compaction",
 		timestamp: nextTimestamp(),
-		summary: "Legacy Pi summary",
+		summary: "  ",
 		firstKeptEntryId: olderUser.id,
 		tokensBefore: 512,
 	};
@@ -580,7 +672,7 @@ test("session_before_compact falls through to the configured-model fallback when
 		preparation: {
 			tokensBefore: 768,
 			firstKeptEntryId: currentUser.id,
-			previousSummary: "Legacy Pi summary",
+			previousSummary: nonNativeCompaction.summary,
 			messagesToSummarize: [],
 			turnPrefixMessages: [],
 		},
@@ -602,11 +694,11 @@ test("session_before_compact falls through to the configured-model fallback when
 
 	expect(result).toBeUndefined();
 	expect(compactCalls).toHaveLength(0);
-	// Responses compact declined (non-native latest entry) → configured-model fallback is consulted.
+	expect(v2CompactCalls).toHaveLength(0);
 	expect(fallbackCalls).toHaveLength(1);
 });
 
-test("continuity-break opt-in restarts native compaction from Pi's current session context", async () => {
+test.each(["Legacy Pi summary used as the recovery baseline", " "])("continuity-break opt-in restarts native compaction with Pi summary '%s'", async (summary) => {
 	const { sessionBeforeCompact, compactCalls, fallbackCalls } = await loadHookHarness({
 		config: { compactionVersion: "v1", allowCompactionContinuityBreak: true },
 	});
@@ -616,7 +708,7 @@ test("continuity-break opt-in restarts native compaction from Pi's current sessi
 		type: "compaction",
 		id: "non_native_recovery_compaction",
 		timestamp: nextTimestamp(),
-		summary: "Legacy Pi summary used as the recovery baseline",
+		summary,
 		firstKeptEntryId: olderUser.id,
 		tokensBefore: 512,
 	};
@@ -654,7 +746,7 @@ test("continuity-break opt-in restarts native compaction from Pi's current sessi
 	expect(compactRequest.model).toBe(model.id);
 	expect(compactRequest.instructions).toBe("Current instructions for continuity recovery");
 	expect(compactRequest.input).toEqual(await serializeResponsesInput(model, sessionContextMessages));
-	expect(JSON.stringify(compactRequest.input)).toContain("Legacy Pi summary used as the recovery baseline");
+	expect(JSON.stringify(compactRequest.input)).toContain(summary);
 	expect(result.compaction.firstKeptEntryId).toBe(currentUser.id);
 });
 

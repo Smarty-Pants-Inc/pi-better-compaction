@@ -39,8 +39,8 @@ export type DebugArtifactKind =
 export type ExtensionConfig = {
 	enabled: boolean;
 	/**
-	 * Allow a Responses session whose latest compaction was not created by this extension
-	 * to restart native compaction from Pi's current serialized session context.
+	 * Allow restarting Responses compaction even when the latest non-native
+	 * compaction has no readable summary. Plain summaries need no opt-in.
 	 */
 	allowCompactionContinuityBreak: boolean;
 	/**
