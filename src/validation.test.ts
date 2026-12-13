@@ -3,6 +3,7 @@ import type { ThinkingContent } from "@earendil-works/pi-ai";
 import { convertResponsesMessages } from "@earendil-works/pi-ai/api/openai-responses-shared";
 import { buildSessionContext, convertToLlm } from "@earendil-works/pi-coding-agent";
 import { registerExtensionRuntime } from "./extension-runtime";
+import { inputLimit, refusedBeforeOutput } from "./fitting-prefix";
 import { clearRequestContextCache } from "./request-context-cache";
 import {
 	createResponsesInputParitySignature,
@@ -305,6 +306,7 @@ function createContext(args: {
 
 async function loadHookHarness(options: HookHarnessOptions = {}): Promise<{
 	offers: Map<string, (data: unknown) => void>;
+	context: HookHandler;
 	sessionBeforeCompact: HookHandler;
 	beforeProviderRequest: HookHandler;
 	compactCalls: Array<Record<string, unknown>>;
@@ -381,6 +383,7 @@ async function loadHookHarness(options: HookHarnessOptions = {}): Promise<{
 
 	return {
 		offers,
+		context: handlers.get("context")!,
 		sessionBeforeCompact,
 		beforeProviderRequest,
 		compactCalls,
@@ -1522,7 +1525,7 @@ test("V2 compacts through the last user, then replays every sibling and its outp
 		config: { retainedMessageMaxItemTokens: 100 },
 		v2CompactResult: { ok: true, compactionItem: { type: "compaction", id: "cmp_prefix", encrypted_content: "opaque" } },
 	});
-	const model = { ...defaultModel, contextWindow: 4000, maxTokens: 1000 };
+	const model = { ...defaultModel, contextWindow: 3000, maxTokens: 1000 };
 	const a = createToolCallBlock("call_a", "inspect", { n: 1 });
 	const b = createToolCallBlock("call_b", "inspect", { n: 2 });
 	const branch = [
@@ -1547,8 +1550,90 @@ test("V2 compacts through the last user, then replays every sibling and its outp
 	expect(window.at(-6)).toMatchObject({ type: "compaction", id: "cmp_prefix" });
 	const entry: TestSessionEntry = { type: "compaction", id: "cp", timestamp: nextTimestamp(), ...result.compaction };
 	const payload = await buildPiReplayPayload({ model, instructions: "instructions", freshPreamble: "fresh", branchEntries: [...branch, entry], compactionEntry: entry });
-	const replay = await beforeProviderRequest({ payload }, createContext({ model, branchEntries: [...branch, entry] })) as { input: unknown[] };
+	const replay = await beforeProviderRequest(
+		{ payload: { ...payload, max_output_tokens: 16 } }, createContext({ model, branchEntries: [...branch, entry] }),
+	) as { input: unknown[]; max_output_tokens: number };
 	expect(replay.input.slice(1)).toEqual(window);
+	expect(replay.max_output_tokens).toBe(16); // No route override: preserve Pi's allowance.
+});
+
+test("route limits default to Pi's window and never undercut the compaction threshold", () => {
+	expect(inputLimit(272000, undefined, 27200)).toBe(272000);
+	expect(inputLimit(272000, 144000, 27200)).toBe(244800);
+	expect(inputLimit(1050000, 922000, 220201)).toBe(922000);
+	expect(inputLimit(272000, 922000, 27200)).toBe(272000);
+});
+
+test("only a pre-output context refusal permits a smaller recovery", () => {
+	const refused = (fields: Record<string, unknown>) => refusedBeforeOutput({
+		role: "assistant", provider: "openai", stopReason: "error", content: [], ...fields,
+	} as never);
+	for (const errorMessage of [
+		"OpenAI API error (400): context length exceeded",
+		"openai API error: context length exceeded",
+		"Your input exceeds the context window of this model. Please adjust your input and try again.",
+		"Error Code context_too_large: too long",
+	]) expect(refused({ errorMessage })).toBe(true);
+	expect(refused({ provider: "proxy", errorMessage: "proxy API error: context length exceeded" })).toBe(true);
+	const recovery = { recovery: "context_length_exceeded" };
+	expect(refused({ recovery })).toBe(true);
+	expect(refused({ recovery, content: [{ type: "text", text: "partial" }] })).toBe(false);
+	expect(refused({ recovery, usage: { input: 10 } })).toBe(false);
+	expect(refused({ recovery: { recovery: "retryable" }, errorMessage: "OpenAI API error: context length exceeded" })).toBe(false);
+	expect(refused({ errorMessage: "OpenAI API error (400)" })).toBe(false);
+});
+
+test("no per-model input limit leaves Pi in control of the output budget", async () => {
+	const { beforeProviderRequest } = await loadHookHarness();
+	const model = { ...defaultModel, contextWindow: 4000, maxTokens: 1000 };
+	const user = createUserEntry("u", "a".repeat(11000));
+	const payload = { model: model.id, input: await serializeResponsesInput(model, [user.message!]), max_output_tokens: 16 };
+	const ctx = createContext({ model, branchEntries: [user] });
+	expect(await beforeProviderRequest({ payload }, ctx)).toBeUndefined();
+	expect(await beforeProviderRequest({ payload: { ...payload, input: [] } }, ctx)).toBeUndefined();
+	expect(payload.max_output_tokens).toBe(16);
+});
+
+test("an interrupted call and its serializer stub stay together in a fitting prefix", async () => {
+	const hooks = await loadHookHarness({
+		config: { retainedMessageMaxItemTokens: 100 },
+		v2CompactResult: { ok: true, compactionItem: { type: "compaction", encrypted_content: "opaque" } },
+	});
+	const model = { ...defaultModel, contextWindow: 3000, maxTokens: 1000 };
+	const branch = [
+		createUserEntry("u", "history".repeat(1000)),
+		createAssistantEntry("orphan", [createToolCallBlock("old", "read", {})], model, "toolUse"),
+		createUserEntry("next", "Continue"),
+		createAssistantEntry("a", [createToolCallBlock("new", "read", {})], model, "toolUse"),
+		createToolResultEntry("r", "new|fc_new", "read", "tail".repeat(1200)),
+	];
+	const event = { reason: "manual", signal: new AbortController().signal, preparation: {
+		firstKeptEntryId: "a", tokensBefore: 3500, messagesToSummarize: [], turnPrefixMessages: [],
+	} };
+	const result = await hooks.sessionBeforeCompact(event, createContext({ model, branchEntries: branch }));
+	expect(result).toHaveProperty("compaction");
+	const sent = (hooks.v2CompactCalls[0]!.request as { input: unknown[] }).input;
+	expect(sent[1]).toMatchObject({ type: "function_call", call_id: "old" });
+	expect(sent[2]).toMatchObject({ type: "function_call_output", call_id: "old", output: "No result provided" });
+	expect(sent).toHaveLength(4);
+});
+
+test("pre-admission projects only the checkpoint's spilled tool result, leaving the source intact", async () => {
+	const { context } = await loadHookHarness();
+	const tool = createToolResultEntry("tool", "call_a|fc_a", "inspect", "original");
+	const output = "Full output saved to: result.jsonl";
+	const entry = createCompactionEntry({
+		id: "cp", firstKeptEntryId: "tool",
+		compactedWindow: [{ type: "function_call_output", call_id: "call_a", output }],
+	});
+	entry.details!.strategy = NATIVE_COMPACTION_STRATEGY_V2;
+	entry.details!.spills = [{ toolCallId: "call_a|fc_a", timestamp: tool.message!.timestamp as number, index: 0 }];
+	const other = { ...tool.message, timestamp: 1 };
+	const messages = [createCompactionSummaryMessage(entry), tool.message, other];
+	const result = await context({ messages }, createContext({ branchEntries: [tool, entry] })) as { messages: unknown[] };
+	expect(result.messages[1]).toEqual({ ...tool.message, content: [{ type: "text", text: output }] });
+	expect(result.messages[2]).toEqual(other);
+	expect(tool.message!.content).toEqual([{ type: "text", text: "original" }]);
 });
 
 test("V2 failure falls through to configured-model fallback", async () => {

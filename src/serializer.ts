@@ -186,10 +186,7 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 	options: SerializeResponsesMessagesOptions = {},
 ): ResponsesInputItem[] {
 	const llmMessages = convertToLlm(messages);
-	const transformedMessages = transformMessagesForResponses(llmMessages);
-	// Stub results inserted by the compatibility serializer must not authorize
-	// a prefix cut: only real projected results close a pending call group.
-	const original = options.messageStarts && new Set(llmMessages);
+	const transformedMessages = transformMessagesForResponses(llmMessages, !!options.messageStarts);
 	const input: ResponsesInputItem[] = [];
 
 	if (options.includeInstructionsInInput && options.instructions) {
@@ -201,7 +198,9 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 
 	let messageIndex = 0;
 	for (const message of transformedMessages) {
-		if (original?.has(message)) options.messageStarts?.set(input.length, message);
+		// An orphan from an interrupted turn and its compatibility stub are
+		// one completed group for splitting, just like a call with a result.
+		options.messageStarts?.set(input.length, message);
 		if (message.role === "user") {
 			const item = serializeUserMessage(message, model);
 			if (item) input.push(item);
@@ -288,7 +287,7 @@ export function compareCompactRequestToPayload(
 	};
 }
 
-function transformMessagesForResponses(messages: Message[]): Message[] {
+function transformMessagesForResponses(messages: Message[], closeTrailingCalls: boolean): Message[] {
 	const transformed: Message[] = [];
 	let pendingToolCalls: ToolCall[] = [];
 	let existingToolResultIds = new Set<string>();
@@ -329,6 +328,7 @@ function transformMessagesForResponses(messages: Message[]): Message[] {
 		transformed.push(message);
 	}
 
+	if (closeTrailingCalls) transformed.push(...createSyntheticToolResults(pendingToolCalls, existingToolResultIds));
 	return transformed;
 }
 

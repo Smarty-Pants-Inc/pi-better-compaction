@@ -9,6 +9,7 @@ import type {
 	TurnEndEvent,
 	TurnEndEventResult,
 } from "@earendil-works/pi-coding-agent";
+import { SettingsManager } from "@earendil-works/pi-coding-agent";
 import type { Message } from "@earendil-works/pi-ai";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import {
@@ -91,6 +92,8 @@ export type ExtensionRuntimeDependencies = {
 type RuntimeState = {
 	pendingInline?: NativeCompactionDetails;
 	measuring?: boolean;
+	seenRequest?: boolean;
+	inputLimits?: Map<string, number>;
 	getThinkingLevel?: () => ThinkingLevel | undefined;
 	/** Compaction entry whose block the in-flight provider request carries. */
 	pendingAnthropicReplay?: string;
@@ -409,7 +412,7 @@ async function runResponsesV2Compact(
 	runtime: NativeCompactionRuntime,
 	dependencies: ExtensionRuntimeDependencies,
 	branchEntries: readonly SessionEntry[] = ctx.sessionManager.getBranch(),
-	inline?: { history: unknown[]; frame: number },
+	inline?: { history: unknown[]; frame: number; limit: number },
 ): Promise<ResponsesCompactOutcome> {
 	let starts = new Map<number, Message>();
 	const instructions = buildCompactionInstructions(ctx.getSystemPrompt(), event.customInstructions);
@@ -483,6 +486,14 @@ async function runResponsesV2Compact(
 		if (!alignPrunedInput(inline.history, request.input)) throw new InputBoundary();
 		request.input = inline.history as ResponsesInputItem[];
 	}
+	const limit = inline?.limit ?? routeInputLimit(ctx, runtime, event.preparation.settings?.reserveTokens);
+	// A following prompt may trigger threshold compaction before its
+	// before_provider_request hook. Do not replay a previously uncertain
+	// send through this earlier path, including after a session reopen.
+	if (event.reason === "threshold" &&
+		sizeRequest({ ...request }, runtime.currentModel, branchEntries, true, limit).action === "block") {
+		throw new InputBoundary();
+	}
 	let recovery = false;
 	if (event.reason === "overflow" && event.willRetry) {
 		for (let i = branchEntries.length - 1; i >= 0; i--) {
@@ -496,15 +507,20 @@ async function runResponsesV2Compact(
 		}
 	}
 	const fitted = await compactFittingPrefix({
-		ctx, model: runtime.currentModel, request, starts,
+		ctx, model: runtime.currentModel, request, starts, limit,
 		maxItemTokens: config.retainedMessageMaxItemTokens,
 		tokensBefore: event.preparation.tokensBefore,
 		forcePrefix: !!inline || recovery,
 		replayFrame: inline?.frame,
-		execute: (prefix, split) => dependencies.executeV2Compaction({
-			runtime, request: prefix, signal: event.signal, settings: config, context: ctx,
-			...(split ? { maxRetries: 0 } : {}),
-		}),
+		execute: (prefix, split) => {
+			writeDebugArtifact("compaction-event", {
+				event: "responses-input-budget", inputLimit: limit, model: runtime.model, action: split ? "prefix" : "full",
+			}, config, ctx);
+			return dependencies.executeV2Compaction({
+				runtime, request: prefix, signal: event.signal, settings: config, context: ctx,
+				...(split ? { maxRetries: 0 } : {}),
+			});
+		},
 	});
 	if (!fitted.ok) {
 		const v2Result = fitted.failure;
@@ -556,6 +572,8 @@ async function runResponsesV2Compact(
 		if (fitted.split) throw new InputBoundary();
 		return { outcome: "failed" };
 	}
+
+	if (fitted.spills.length && !inline) details.spills = fitted.spills;
 
 	// V2 blob is encrypted; no summary text can be extracted.
 	const compaction = createNativeCompactionResult({
@@ -900,8 +918,38 @@ function rewriteAnthropicRequest(
 function refuseInput(ctx: ExtensionContext, error: unknown): void {
 	const calls = error instanceof InputBoundary && error.calls.length ? ` (calls: ${error.calls.join(", ")})` : "";
 	notifyWarning(ctx, `Request blocked: native compaction could not safely fit the input${calls}. ` +
-		"Your message and results are saved. Do not repeat tool calls. Use a larger context model or /tree before this input and send smaller parts.");
+		"Your message and results are saved. Do not repeat tool calls. Try /compact, use a larger context model, or branch with /tree before this input and send smaller parts.");
 	ctx.abort();
+}
+
+// getCompactionSettings resolves reserveTokens but drops extension fields.
+// Read the merged per-model override through Pi, respecting project trust.
+function routeInputLimit(ctx: ExtensionContext, runtime: NativeCompactionRuntime, reserve?: number): number {
+	const model = runtime.currentModel;
+	if (!(model.contextWindow > 0)) return Infinity;
+	try {
+		const manager = SettingsManager.create(ctx.cwd, undefined, { projectTrusted: ctx.isProjectTrusted?.() ?? false });
+		// Earlier hosts only expose getGlobalSettings().
+		const settings = (manager as { getSettings?: () => ReturnType<typeof manager.getGlobalSettings> }).getSettings?.()
+			?? manager.getGlobalSettings();
+		const key = `${model.provider}/${model.id}`;
+		const override = settings.compaction?.modelOverrides?.[key] as { inputLimit?: number } | undefined;
+		return inputLimit(model.contextWindow, override?.inputLimit, reserve ?? manager.getCompactionReserveTokens(model));
+	} catch {
+		return model.contextWindow;
+	}
+}
+
+// The Responses route enforces its input budget separately. Pi chose its
+// allowance before the rewrite, sometimes against a multi-megabyte result
+// now represented by a file reference. An accepted input leaves the full
+// model output reserve. Never adjust an ordinary usage-backed request.
+function withOutputReserve(payload: ResponsesCompatibleRequestPayload, runtime: NativeCompactionRuntime, limit: number) {
+	const model = runtime.currentModel;
+	const reserve = Math.min(model.maxTokens, model.contextWindow - limit);
+	if (runtime.api !== "openai-responses" || !(reserve > 0) || payload.max_output_tokens === reserve) return payload;
+	if (model.compat && "supportsMaxOutputTokens" in model.compat && !model.compat.supportsMaxOutputTokens) return payload;
+	return { ...payload, max_output_tokens: reserve };
 }
 
 // Pi can be below its trigger even when the complete request cannot fit.
@@ -917,11 +965,22 @@ async function preflight(
 	state: RuntimeState,
 ) {
 	const model = runtime.currentModel;
-	if (config.compactionVersion !== "v2" || !Number.isFinite(inputLimit(model))) return payload;
+	if (config.compactionVersion !== "v2" || !(model.contextWindow > 0)) return payload;
+	// Per-registration and lazy: no settings I/O at startup or on each turn.
+	const cache = state.inputLimits ??= new Map();
+	const key = `${model.provider}/${model.id}:${model.contextWindow}`;
+	const limit = cache.get(key) ?? routeInputLimit(ctx, runtime);
+	cache.set(key, limit);
 	try {
-		const { action, tokens: tokensBefore } = sizeRequest(payload, model, branch);
+		const { action, tokens: tokensBefore } = sizeRequest(payload, model, branch, !state.seenRequest, limit);
+		state.seenRequest = true;
 		state.measuring = action === "measure";
-		if (action === "send" || action === "measure") return payload;
+		writeDebugArtifact("compaction-event", {
+			event: "responses-input-budget", inputLimit: limit, model: runtime.model, action, tokensBefore,
+		}, config, ctx);
+		if (action === "send" || action === "measure") {
+			return state.pendingResponsesReplay || state.measuring ? withOutputReserve(payload, runtime, limit) : payload;
+		}
 		if (action === "block") throw new InputBoundary();
 		const preamble = extractFreshAuthoritativePreamble(payload);
 		if (!preamble) throw new InputBoundary();
@@ -933,11 +992,13 @@ async function preflight(
 			preparation: { firstKeptEntryId: branch.at(-1)?.id, tokensBefore },
 			signal: ctx.signal ?? new AbortController().signal,
 		} as SessionBeforeCompactEvent;
-		const result = await runResponsesV2Compact(event, ctx, config, runtime, dependencies, branch, { history, frame });
+		const result = await runResponsesV2Compact(event, ctx, config, runtime, dependencies, branch, { history, frame, limit });
 		if (result.outcome !== "success" || !result.compaction.details) throw new InputBoundary();
 		const details = result.compaction.details;
-		const rewritten = { ...payload, input: [...leadingInput, ...details.compactedWindow, ...trailingInput] };
-		if (estimateInput(rewritten) >= inputLimit(model)) throw new InputBoundary();
+		const rewritten = withOutputReserve({
+			...payload, input: [...leadingInput, ...details.compactedWindow, ...trailingInput],
+		}, runtime, limit);
+		if (estimateInput(rewritten) >= limit) throw new InputBoundary();
 		state.pendingInline = { ...details, keepResponse: true };
 		return rewritten;
 	} catch (error) {
@@ -1321,6 +1382,8 @@ export function registerExtensionRuntime(
 	};
 
 	pi.on("session_start", (_event, ctx) => {
+		state.seenRequest = false;
+		state.inputLimits = undefined;
 		const { config, source, warnings } = dependencies.loadExtensionConfig();
 		if (!config.enabled) return;
 
@@ -1385,6 +1448,29 @@ export function registerExtensionRuntime(
 			return { cancel: true };
 		}
 	});
+	// Pi admits converted messages before before_provider_request. A raw
+	// kept result can fail that admission even though its checkpoint already
+	// contains the durable, readable spill. Project that same reference only
+	// for the original call; leave the journal and subsequent calls untouched.
+	pi.on("context", (event, ctx) => {
+		if (!ctx.model || !event.messages.some(message => message.role === "compactionSummary")) return;
+		const entry = findLatestCompactionEntry(ctx.sessionManager.getBranch());
+		if (!isNativeCompactionEntry(entry) || entry.details.strategy !== NATIVE_COMPACTION_STRATEGY_V2 ||
+			!entry.details.spills?.length) return;
+		const { provider, api, model, spills, compactedWindow } = entry.details;
+		if (provider !== ctx.model.provider || api !== ctx.model.api || model !== ctx.model.id) return;
+		const { config } = dependencies.loadExtensionConfig();
+		if (!config.enabled || !config.responsesCompactApis.includes(api)) return;
+		return { messages: event.messages.map(message => {
+			if (message.role !== "toolResult") return message;
+			const spill = spills.find(s => s.toolCallId === message.toolCallId && s.timestamp === message.timestamp);
+			if (!spill) return message;
+			const item = compactedWindow[spill.index] as Record<string, unknown> | undefined;
+			if (item?.type !== "function_call_output" || item.call_id !== message.toolCallId.split("|")[0] ||
+				typeof item.output !== "string") return message;
+			return { ...message, content: [{ type: "text" as const, text: item.output }] };
+		}) };
+	});
 	pi.on("before_provider_request", (event, ctx) => {
 		// Any new request, including a queued follow-up, already serves as the resend.
 		state.resendAfterBlockRejection = false;
@@ -1411,7 +1497,7 @@ export function registerExtensionRuntime(
 		if (measuring && event.message.role === "assistant" && event.message.stopReason === "error" &&
 			(event.toolResults.length || !refusedBeforeOutput(event.message))) {
 			notifyWarning(ctx, "Request blocked: no confirmed input refusal before output. The message is saved. " +
-				"Check the last turn and tool effects before continuing; nothing was retried.");
+				"Check the last turn and tool effects before continuing with /compact; nothing was retried.");
 			ctx.abort();
 			return undefined;
 		}

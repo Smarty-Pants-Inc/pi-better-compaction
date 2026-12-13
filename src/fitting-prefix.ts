@@ -10,15 +10,22 @@ import type { NativeCompactionRequestBody, ResponsesInputItem } from "./serializ
 // Pi's projection uses four characters per token; pi-ai's no-usage and
 // trailing-text estimate uses 3.5. Count serialized framing as well. These
 // are estimates, not a tokenizer: a structured server rejection is decisive.
-export function estimateInput(value: unknown): number {
-	return Math.ceil(JSON.stringify(value, (key, item) =>
+function inputChars(value: unknown): number {
+	return JSON.stringify(value, (key, item) =>
 		key === "image_url" && typeof item === "string" && item.startsWith("data:") ? " ".repeat(4800) : item,
-	).length / 3.5);
+	).length;
 }
 
-export function inputLimit(model: { contextWindow: number; maxTokens: number }): number {
-	const limit = model.contextWindow - model.maxTokens;
-	return limit > 0 ? limit : Infinity;
+export function estimateInput(value: unknown): number {
+	return Math.ceil(inputChars(value) / 3.5);
+}
+
+// Pi's window is its input bound. Only an explicitly configured route
+// reserves output separately; never move Pi's automatic cut point earlier.
+export function inputLimit(window: number, override?: number, reserve?: number): number {
+	if (!(window > 0)) return Infinity;
+	if (!override || override < 1 || !Number.isSafeInteger(override) || reserve === undefined) return window;
+	return Math.min(window, Math.max(override, window - reserve));
 }
 
 function sameModelUsage(message: Message, model: NonNullable<ExtensionContext["model"]>): number {
@@ -35,22 +42,42 @@ export function refusedBeforeOutput(message: Message): boolean {
 	if (message.role !== "assistant" || message.stopReason !== "error" || message.content.length ||
 		message.usage?.totalTokens || message.usage?.output || message.usage?.input ||
 		message.usage?.cacheRead || message.usage?.cacheWrite) return false;
+	// Older Pi versions expose only the provider diagnostic. A structured
+	// decision, when present, takes precedence even over matching text.
+	const { recovery } = message as { recovery?: string | { recovery?: string } };
+	const decision = typeof recovery === "string" ? recovery : recovery?.recovery;
+	if (decision !== undefined) return decision === "context_length_exceeded";
 	const error = message.errorMessage?.trim() ?? "";
+	const label = /^(.+?) API error(?: \([1-5]\d{2}\))?: context length exceeded$/.exec(error)?.[1];
 	return /^(?:Error Code )?(?:context_too_large|context_length_exceeded)(?::|$)/.test(error) ||
 		error === "Your input exceeds the context window of this model. Please adjust your input and try again." ||
-		error === `${message.provider} API error: context length exceeded`;
+		label?.toLowerCase() === message.provider.toLowerCase();
 }
 
 type InputSizing = { action: "send" | "measure" | "compact" | "block"; tokens: number };
+
+// Both bounds are estimates, not tokenizer guarantees. Sparse controls
+// (415,074 fresh; 486,199 with a measured prefix) used ~8 chars/token
+// for the new text, versus ~4 bytes/token for measured dense text. Even
+// with prior usage, the *delta* is still unmeasured. A straddle risks one
+// ordinary send; only an explicit pre-output refusal permits recovery.
+function sizeDelta(usage: number, delta: unknown, limit: number, failure?: "block" | "compact"): InputSizing {
+	const chars = inputChars(delta);
+	const tokens = usage + Math.ceil(chars / 3.5);
+	if (tokens < limit) return { action: "send", tokens };
+	if (failure) return { action: failure, tokens };
+	return { action: usage + Math.ceil(chars / 8) < limit ? "measure" : "compact", tokens };
+}
 
 /** Count only the unmeasured suffix when provider usage already covers the prefix. */
 export function sizeRequest(
 	payload: ResponsesCompatibleRequestPayload,
 	model: NonNullable<ExtensionContext["model"]>,
 	branch: readonly SessionEntry[],
+	firstRequest: boolean,
+	limit: number,
 ): InputSizing {
-	const limit = inputLimit(model);
-	let failed = false;
+	let failure: "block" | "compact" | undefined;
 	let unmeasuredReplies = 0;
 	for (let i = branch.length - 1; i >= 0; i--) {
 		const entry = branch[i]!;
@@ -60,11 +87,17 @@ export function sizeRequest(
 		const message = entry.message;
 		if (message.role === "assistant") {
 			if (message.provider !== model.provider || message.api !== model.api || message.model !== model.id) break;
-			if (message.stopReason === "error") failed = true;
+			// A process can exit after a confirmed refusal but before the
+			// checkpoint is committed. On reopen rebuild the prefix once,
+			// never resend the refused payload or replay an uncertain turn.
+			if (message.stopReason === "error") {
+				failure = firstRequest && !failure && refusedBeforeOutput(message) ? "compact" : "block";
+			}
 			const usage = sameModelUsage(message, model);
 			if (usage > 0) {
 				// Measure the actual wire delta, not the journal (which can include
-				// private details or edits). Include request framing and tool schemas.
+				// private details or edits). Usage already includes the request
+				// frame and tool schemas, so do not charge for them a second time.
 				let end = payload.input.length;
 				while (end > 0) {
 					const item = payload.input[end - 1] as { role?: string; type?: string };
@@ -75,21 +108,14 @@ export function sizeRequest(
 					end--;
 				}
 				if (!end) break;
-				const tokens = usage + estimateInput({ ...payload, input: payload.input.slice(end) });
-				return { action: tokens >= limit ? (failed ? "block" : "compact") : "send", tokens };
+				return sizeDelta(usage, payload.input.slice(end), limit, failure);
 			}
 			if (message.stopReason !== "error" && message.stopReason !== "aborted") {
 				unmeasuredReplies += message.content.filter(block => block.type !== "thinking").length;
 			}
 		}
 	}
-	const tokens = estimateInput(payload);
-	if (tokens < limit) return { action: "send", tokens };
-	if (failed) return { action: "block", tokens };
-	// No tokenizer or measured prefix: if the /4 and /3.5 estimates straddle
-	// the limit, allow one ordinary attempt. Only an unambiguous refusal can
-	// authorize native recovery. Sparse text must not be cut on a ratio alone.
-	return { action: tokens * 3.5 / 4 < limit ? "measure" : "compact", tokens };
+	return sizeDelta(0, payload, limit, failure);
 }
 
 export class InputBoundary extends Error {
@@ -128,6 +154,7 @@ type Plan = {
 	model: NonNullable<ExtensionContext["model"]>;
 	ctx: ExtensionContext;
 	maxItemTokens: number;
+	limit: number;
 	// The actual provider envelope at inline preflight, if available.
 	replayFrame?: number;
 	forcePrefix: boolean;
@@ -141,17 +168,17 @@ type Plan = {
  * The previous opaque checkpoint, if present, is a single indivisible prefix.
  */
 export async function compactFittingPrefix(plan: Plan) {
-	const { request, starts, model, ctx } = plan;
+	const { request, starts, model, ctx, limit } = plan;
 	const { input } = request;
-	const limit = inputLimit(model);
 	const frame = estimateInput({ ...request, input: [{ type: "compaction_trigger" }], stream: true, store: false });
 	const replayFrame = plan.replayFrame ?? frame;
 	const costs = [0];
 	for (const item of input) costs.push(costs.at(-1)! + estimateInput(item));
 	const cuts: { index: number; tokens: number }[] = [];
-	let used = 0;
+	let used = frame;
 	let anchor = 0;
-	const estimate = (end: number) => frame + used + costs[end]! - costs[anchor]!;
+	const trigger = estimateInput({ type: "compaction_trigger" });
+	const estimate = (end: number) => used + costs[end]! - costs[anchor]!;
 	const pending = new Set<string>();
 	let valid = true;
 	let calls: string[] = [];
@@ -169,7 +196,7 @@ export async function compactFittingPrefix(plan: Plan) {
 		if (message.role === "assistant" && usage > 0) {
 			// The response's input usage measures the prefix just before it.
 			// Do not extrapolate a chars/token ratio over that known prefix.
-			used = Math.max(0, usage - message.usage.output);
+			used = Math.max(0, usage - message.usage.output) + trigger;
 			anchor = index;
 		}
 		if (index > 0) cuts.push({ index, tokens: estimate(index) });
@@ -188,6 +215,7 @@ export async function compactFittingPrefix(plan: Plan) {
 	let tail: ResponsesInputItem[] = [];
 	let retained: unknown[];
 	let result: V2CompactionResult;
+	const spills: { toolCallId: string; timestamp: number; index: number }[] = [];
 	while (true) {
 		if (split) {
 			if (!valid || pending.size) throw boundary();
@@ -201,8 +229,11 @@ export async function compactFittingPrefix(plan: Plan) {
 			for (let i = 0; i < tail.length; i++) {
 				const item = tail[i]!;
 				if (!("type" in item) || item.type !== "function_call_output" || estimateInput(item) + replayFrame < limit) continue;
+				const message = starts.get(end + i);
+				if (message?.role !== "toolResult" || message.toolCallId.split("|")[0] !== item.call_id) throw boundary();
 				try {
 					tail[i] = await retainOutput(ctx, item);
+					spills.push({ toolCallId: message.toolCallId, timestamp: message.timestamp, index: i });
 				} catch { throw boundary(); }
 			}
 		}
@@ -226,5 +257,6 @@ export async function compactFittingPrefix(plan: Plan) {
 	}
 	const window = [...retained, result.compactionItem, ...tail];
 	if (replayFrame + estimateInput(window) >= limit) throw boundary();
-	return { ok: true as const, result, window, retained: retained.length, end, split };
+	for (const spill of spills) spill.index += retained.length + 1;
+	return { ok: true as const, result, window, retained: retained.length, end, split, spills };
 }
