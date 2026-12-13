@@ -5,6 +5,7 @@ import type {
 	ExtensionAPI,
 	ExtensionContext,
 	SessionBeforeCompactEvent,
+	SessionBeforeCompactResult,
 	SessionEntry,
 	TurnEndEvent,
 	TurnEndEventResult,
@@ -734,14 +735,63 @@ async function runAnthropicCompact(
 	};
 }
 
+type NativeFailure = "native_refused" | "owner_failed" | "invalid_native_result";
+
+// Own only the managed V2 Responses path. Decide synchronously, before auth or
+// provider work; no event-bus publisher or later handler identifies this attempt.
+function ownsNativeAttempt(event: SessionBeforeCompactEvent, ctx: ExtensionContext, config: ExtensionConfig): boolean {
+	const model = ctx.model;
+	return (event.reason === "manual" || event.reason === "threshold") &&
+		config.enabled && config.compactionVersion === "v2" && model?.provider === "openai" &&
+		model.api === "openai-responses" && config.responsesCompactApis.includes(model.api) &&
+		!!model.id?.trim() && !!normalizeBaseUrl(model.baseUrl);
+}
+
+async function runOwnedAttempt(
+	event: SessionBeforeCompactEvent,
+	ctx: ExtensionContext,
+	dependencies: ExtensionRuntimeDependencies,
+	state: RuntimeState,
+	config: ExtensionConfig,
+): Promise<SessionBeforeCompactResult & { nativeFailure?: NativeFailure }> {
+	let failure: NativeFailure = "owner_failed";
+	try {
+		// Preserve the provider outcome even if the fitting-prefix guard later
+		// rejects the window. Only an explicit input overflow can try a smaller cut.
+		const result = await handleSessionBeforeCompact(event, ctx, {
+			...dependencies,
+			async executeV2Compaction(options) {
+				const response = await dependencies.executeV2Compaction({ ...options, maxRetries: 0 });
+				if (response.ok) {
+					const item = response.compactionItem;
+					if (item?.type !== "compaction" || typeof item.id !== "string" || !item.id.trim() ||
+						typeof item.encrypted_content !== "string" || !item.encrypted_content.trim()) {
+						failure = "invalid_native_result";
+						return { ok: false, reason: "no-compaction-output" };
+					}
+				} else if (response.reason !== "context-too-large") {
+					failure = response.reason === "no-compaction-output" || response.reason === "multiple-compaction-outputs" ||
+						response.reason === "uncertain-output" ? "invalid_native_result" : "native_refused";
+				}
+				return response;
+			},
+		}, state, config, true);
+		if (event.signal.aborted) return { cancel: true };
+		if (result?.compaction) return result;
+	} catch {
+		// A claimed handler must not throw into Pi's ordinary extension fallback.
+	}
+	return event.signal.aborted ? { cancel: true } : { nativeFailure: failure };
+}
+
 async function handleSessionBeforeCompact(
 	event: SessionBeforeCompactEvent,
 	ctx: ExtensionContext,
 	dependencies: ExtensionRuntimeDependencies,
-	state: RuntimeState = {},
-	claimed?: ExtensionConfig,
+	state: RuntimeState,
+	config: ExtensionConfig,
+	claimed: boolean,
 ) {
-	const config = claimed ?? dependencies.loadExtensionConfig().config;
 	if (!config.enabled) return undefined;
 
 	writeDebugArtifact(
@@ -1439,7 +1489,12 @@ export function registerExtensionRuntime(
 		const claimed = claims.get(event.signal);
 		claims.delete(event.signal);
 		try {
-			const result = await handleSessionBeforeCompact(event, ctx, dependencies, state, claimed);
+			const config = claimed ?? dependencies.loadExtensionConfig().config;
+			if (ownsNativeAttempt(event, ctx, config)) {
+				if (event.signal.aborted) return { cancel: true };
+				return runOwnedAttempt(event, ctx, dependencies, state, config);
+			}
+			const result = await handleSessionBeforeCompact(event, ctx, dependencies, state, config, !!claimed);
 			if (claimed && !result?.compaction && !event.signal.aborted) throw new InputBoundary();
 			return result;
 		} catch (error) {
