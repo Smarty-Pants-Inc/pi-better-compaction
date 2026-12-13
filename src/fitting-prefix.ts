@@ -1,5 +1,5 @@
-import { mkdtemp, writeFile } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, join } from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { ResponsesCompatibleRequestPayload } from "./runtime";
@@ -126,9 +126,14 @@ export class InputBoundary extends Error {
 
 // No scratch-store dependency: a replayed reference must still work after
 // process exit. Persist exactly the projected wire item, never raw history.
-async function retainOutput(ctx: ExtensionContext, item: ResponsesInputItem): Promise<ResponsesInputItem> {
-	const parent = ctx.sessionManager.getSessionDir();
+export async function retainOutput(ctx: ExtensionContext, item: ResponsesInputItem): Promise<ResponsesInputItem> {
+	// Keep the file beside the session file itself. A session opened by path
+	// need not live in the configured session directory, and that directory
+	// may not exist yet; create the parent privately instead of failing.
+	const sessionFile = ctx.sessionManager.getSessionFile?.();
+	const parent = sessionFile ? dirname(sessionFile) : ctx.sessionManager.getSessionDir();
 	if (!parent || !isAbsolute(parent)) throw new InputBoundary();
+	await mkdir(parent, { recursive: true, mode: 0o700 });
 	if (!("output" in item)) throw new InputBoundary();
 	const { output, ...header } = item;
 	const text = typeof output === "string" ? output : JSON.stringify(output);
