@@ -8,7 +8,7 @@ A [pi](https://github.com/nicepkg/pi) extension that upgrades context compaction
 2. **Anthropic Messages API** uses Anthropic's on-demand server-side compaction (beta `compact-2026-09-04`) and replays the signed compaction block.
 3. **All other APIs** (Gemini, etc.) can run pi's built-in compaction with a **dedicated cheaper/faster model**, so summarization doesn't consume quota on your primary model.
 
-Everything fails open — if any step cannot proceed, pi's default compaction takes over.
+Ordinary unsupported compaction paths fall back to Pi. A claimed native operation or an unsafe Responses input instead stops with a warning if it cannot be compacted without losing history.
 
 ## Install
 
@@ -62,6 +62,22 @@ If the file doesn't exist, all defaults apply. The extension never creates this 
 }
 ```
 
+### Responses input limits (Pi settings.json)
+
+V2 uses `model.contextWindow` as the input bound by default. It does **not** subtract the model's maximum output from that window. If a route enforces a separate, smaller input bound, set `inputLimit` alongside `reserveTokens` in **Pi's active settings.json**, not this extension's config file:
+
+```json
+{
+  "compaction": {
+    "modelOverrides": {
+      "provider/model-id": { "reserveTokens": 220201, "inputLimit": 922000 }
+    }
+  }
+}
+```
+
+The effective limit stays between `contextWindow - reserveTokens` and `contextWindow`, so an override cannot move Pi's compaction threshold earlier. Use positive integer limits and reload after changing settings. Without a separate input limit, Pi retains control of the output allowance.
+
 ### Options reference
 
 | Option | Type | Default | Description |
@@ -103,6 +119,9 @@ When pi triggers compaction (`session_before_compact`):
 
 1. **Responses API detected** → run native compaction (V2 or V1 per config):
    - **V2**: streams a request with `compaction_trigger` to `/responses`; the API returns an encrypted compaction blob. Retained user/developer messages + blob form the compacted context.
+   - If the V2 input would exceed the route's input limit, compact the largest fitting complete prefix. Keep the last assistant tool-call group and all its results together after the server checkpoint. A single result too large to replay is retained beside the session in a private, paged JSONL file; the matching result gives the absolute path and reading instructions. Keep these files with the session.
+   - V2 counts the last applicable provider usage plus the unmeasured serialized suffix and framing (the whole request if no usage applies). It estimates that part at 8 and 3.5 characters per token. These are **estimates**, not tokenizer guarantees: sparse loopback fixtures modeled 415,074 input tokens for a fresh prompt and 486,199 with a measured prefix (~8 characters per new token); measured dense ASCII was closer to 4 bytes per token.
+   - If even the lower estimate reaches the input budget, compact before dispatch. Where the estimates straddle the budget, allow one ordinary request rather than prematurely discarding sparse input. This deliberately risks a route refusal; recovery relies on a confirmed refusal before any output, tool effect or billed usage, never on a timeout or HTTP status alone. Only one smaller native prefix recovery is allowed. Responses replays and these measurement attempts reserve the full model output allowance on routes with separate input and output limits. If there is no safe cut, use a larger model or branch with `/tree` and send smaller parts. Do not repeat completed tool calls.
    - **V1**: POSTs to `/responses/compact`; receives an opaque compacted window.
    - If the latest compaction is a readable Pi or Anthropic summary, native compaction starts from the summary and the messages Pi still shows the model. It does not resend the replaced history or the signed Anthropic block.
    - On success, the compacted window is stored and replayed on subsequent requests via `before_provider_request`.

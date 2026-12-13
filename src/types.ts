@@ -138,6 +138,10 @@ export type NativeCompactionIdentity = {
 };
 
 export type NativeCompactionDetails = NativeCompactionIdentity & {
+	/** Inline checkpoint committed at turn_end: the responding assistant and tools are live history. */
+	keepResponse?: boolean;
+	/** Only native spills: source tool identity and position of its reference in compactedWindow. */
+	spills?: { toolCallId: string; timestamp: number; index: number }[];
 	strategy: CompactionStrategy;
 	compactedWindow: unknown[];
 	compactResponseId?: string;
@@ -269,6 +273,10 @@ export function isNativeCompactionDetails(value: unknown): value is NativeCompac
 	return (
 		COMPACTION_STRATEGIES.includes(value.strategy) &&
 		isNativeCompactionIdentity(value as unknown) &&
+		(value.keepResponse === undefined || typeof value.keepResponse === "boolean") &&
+		(value.spills === undefined || (Array.isArray(value.spills) && value.spills.every(spill =>
+			isRecord(spill) && isNonEmptyString(spill.toolCallId) && isFiniteNonNegativeNumber(spill.timestamp) &&
+			Number.isSafeInteger(spill.index)))) &&
 		Array.isArray(value.compactedWindow) &&
 		value.compactedWindow.every(isCompactedWindowItem) &&
 		isNonEmptyString(value.createdAt) &&

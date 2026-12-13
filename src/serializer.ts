@@ -116,6 +116,8 @@ export type NativeCompactionRequestBody = {
 export type SerializeResponsesMessagesOptions = {
 	instructions?: string;
 	includeInstructionsInInput?: boolean;
+	/** Native prefix planning: all items emitted by one message share one boundary. */
+	messageStarts?: Map<number, Message>;
 	/** Replay only: emit and index the developer items backed by persisted section patches. */
 	sectionUpdates?: Map<number, ResponsesInputMessageItem>;
 	/** Parity comparison only: match older Pi's readable foreign thinking items. */
@@ -160,10 +162,11 @@ export function serializeMessagesToCompactRequest<TApi extends Api>(args: {
 	model: Model<TApi>;
 	messages: AgentMessage[];
 	instructions: string;
+	messageStarts?: Map<number, Message>;
 }): NativeCompactionRequestBody {
 	return {
 		model: args.model.id,
-		input: serializeMessagesToResponsesInput(args.model, args.messages),
+		input: serializeMessagesToResponsesInput(args.model, args.messages, { messageStarts: args.messageStarts }),
 		instructions: sanitizeSurrogates(args.instructions),
 	};
 }
@@ -183,7 +186,7 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 	options: SerializeResponsesMessagesOptions = {},
 ): ResponsesInputItem[] {
 	const llmMessages = convertToLlm(messages);
-	const transformedMessages = transformMessagesForResponses(llmMessages);
+	const transformedMessages = transformMessagesForResponses(llmMessages, !!options.messageStarts);
 	const input: ResponsesInputItem[] = [];
 
 	if (options.includeInstructionsInInput && options.instructions) {
@@ -195,6 +198,9 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 
 	let messageIndex = 0;
 	for (const message of transformedMessages) {
+		// An orphan from an interrupted turn and its compatibility stub are
+		// one completed group for splitting, just like a call with a result.
+		options.messageStarts?.set(input.length, message);
 		if (message.role === "user") {
 			const item = serializeUserMessage(message, model);
 			if (item) input.push(item);
@@ -228,6 +234,7 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 		}
 	}
 
+	options.messageStarts?.delete(input.length); // A skipped final message emitted no items.
 	return input;
 }
 
@@ -280,7 +287,7 @@ export function compareCompactRequestToPayload(
 	};
 }
 
-function transformMessagesForResponses(messages: Message[]): Message[] {
+function transformMessagesForResponses(messages: Message[], closeTrailingCalls: boolean): Message[] {
 	const transformed: Message[] = [];
 	let pendingToolCalls: ToolCall[] = [];
 	let existingToolResultIds = new Set<string>();
@@ -321,6 +328,7 @@ function transformMessagesForResponses(messages: Message[]): Message[] {
 		transformed.push(message);
 	}
 
+	if (closeTrailingCalls) transformed.push(...createSyntheticToolResults(pendingToolCalls, existingToolResultIds));
 	return transformed;
 }
 
