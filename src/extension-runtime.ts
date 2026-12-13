@@ -990,14 +990,15 @@ function routeInputLimit(ctx: ExtensionContext, runtime: NativeCompactionRuntime
 	}
 }
 
-// The Responses route enforces its input budget separately. Pi chose its
-// allowance before the rewrite, sometimes against a multi-megabyte result
-// now represented by a file reference. An accepted input leaves the full
-// model output reserve. Never adjust an ordinary usage-backed request.
+// Inline and replay replace the input, not the caller's output ceiling.
+// Pi exposes an explicit cap and its own clamp in the same field. Supply
+// the route reserve only when the rewritten request has no ceiling.
 function withOutputReserve(payload: ResponsesCompatibleRequestPayload, runtime: NativeCompactionRuntime, limit: number) {
 	const model = runtime.currentModel;
 	const reserve = Math.min(model.maxTokens, model.contextWindow - limit);
-	if (runtime.api !== "openai-responses" || !(reserve > 0) || payload.max_output_tokens === reserve) return payload;
+	if (runtime.api !== "openai-responses" || !(reserve > 0)) return payload;
+	if (payload.max_output_tokens !== undefined || payload.max_tokens !== undefined ||
+		payload.max_completion_tokens !== undefined) return payload;
 	if (model.compat && "supportsMaxOutputTokens" in model.compat && !model.compat.supportsMaxOutputTokens) return payload;
 	return { ...payload, max_output_tokens: reserve };
 }
@@ -1029,7 +1030,7 @@ async function preflight(
 			event: "responses-input-budget", inputLimit: limit, model: runtime.model, action, tokensBefore,
 		}, config, ctx);
 		if (action === "send" || action === "measure") {
-			return state.pendingResponsesReplay || state.measuring ? withOutputReserve(payload, runtime, limit) : payload;
+			return state.pendingResponsesReplay ? withOutputReserve(payload, runtime, limit) : payload;
 		}
 		if (action === "block") throw new InputBoundary();
 		const preamble = extractFreshAuthoritativePreamble(payload);

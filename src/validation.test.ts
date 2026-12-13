@@ -1,7 +1,7 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import type { ThinkingContent } from "@earendil-works/pi-ai";
 import { convertResponsesMessages } from "@earendil-works/pi-ai/api/openai-responses-shared";
-import { buildSessionContext, convertToLlm } from "@earendil-works/pi-coding-agent";
+import { buildSessionContext, convertToLlm, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { registerExtensionRuntime } from "./extension-runtime";
 import { inputLimit, refusedBeforeOutput } from "./fitting-prefix";
 import { clearRequestContextCache } from "./request-context-cache";
@@ -1635,6 +1635,49 @@ test("no per-model input limit leaves Pi in control of the output budget", async
 	expect(await beforeProviderRequest({ payload }, ctx)).toBeUndefined();
 	expect(await beforeProviderRequest({ payload: { ...payload, input: [] } }, ctx)).toBeUndefined();
 	expect(payload.max_output_tokens).toBe(16);
+});
+
+test.each([
+	["max_output_tokens", { max_output_tokens: 256 }, 256],
+	["max_tokens", { max_tokens: 256 }, undefined],
+	["max_completion_tokens", { max_completion_tokens: 256 }, undefined],
+	["no ceiling", {}, 1000],
+] as const)("separate input limit: measurement, inline and replay with %s", async (_, ceiling, expected) => {
+	const model = { ...defaultModel, contextWindow: 4000, maxTokens: 1000 };
+	const override = { inputLimit: 3000, reserveTokens: 1000 };
+	const settings = SettingsManager.inMemory({ compaction: { modelOverrides: { [`${model.provider}/${model.id}`]: override } } });
+	const create = spyOn(SettingsManager, "create").mockReturnValue(settings);
+	try {
+		const compactionItem = { type: "compaction", encrypted_content: "opaque" };
+		const { beforeProviderRequest, v2CompactCalls } = await loadHookHarness({ v2CompactResult: { ok: true, compactionItem } });
+		const user = createUserEntry("u", "x".repeat(11000)); // Estimates straddle the input limit.
+		const payload = { model: model.id, input: await serializeResponsesInput(model, [user.message!]), ...ceiling };
+		expect(await beforeProviderRequest({ payload }, createContext({ model, branchEntries: [user] }))).toBeUndefined();
+		expect(payload).toMatchObject(ceiling);
+
+		const reply = createAssistantEntry("a", [createTextBlock("OK")], model);
+		reply.message!.usage = { input: 2899, output: 100, totalTokens: 2999 };
+		const branch = [createUserEntry("seed", "seed"), reply, createUserEntry("next", "continue")];
+		const input = await serializeResponsesInput(model, branch.map(toReplayMessage));
+		const inline = await beforeProviderRequest(
+			{ payload: { model: model.id, input, ...ceiling } }, createContext({ model, branchEntries: branch }),
+		) as { input: unknown[]; max_output_tokens?: number };
+		expect(v2CompactCalls).toHaveLength(1);
+		expect(inline.input).toContainEqual(compactionItem);
+		expect(inline).toMatchObject(ceiling);
+		expect(inline.max_output_tokens).toBe(expected);
+
+		const entry = createCompactionEntry({ id: "cp", firstKeptEntryId: "seed", model, compactedWindow: inline.input });
+		const branchEntries = [...branch, entry];
+		const replay = await buildPiReplayPayload({
+			model, branchEntries, compactionEntry: entry, instructions: "", freshPreamble: "fresh",
+		});
+		const rewritten = await beforeProviderRequest({ payload: { ...replay, ...ceiling } }, createContext({ model, branchEntries }));
+		expect(rewritten).toMatchObject({ input: [replay.input[0], ...inline.input], ...ceiling });
+		expect((rewritten as { max_output_tokens?: number }).max_output_tokens).toBe(expected);
+	} finally {
+		create.mockRestore();
+	}
 });
 
 test("an interrupted call and its serializer stub stay together in a fitting prefix", async () => {
