@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { renderSystemMessageUpdate } from "@earendil-works/pi-ai";
 import { compact, convertToLlm } from "@earendil-works/pi-coding-agent";
 import type {
 	Api,
@@ -7,6 +8,7 @@ import type {
 	ImageContent,
 	Message,
 	Model,
+	SystemMessage,
 	TextContent,
 	ThinkingContent,
 	ToolCall,
@@ -115,6 +117,8 @@ export type NativeCompactionRequestBody = {
 export type SerializeResponsesMessagesOptions = {
 	instructions?: string;
 	includeInstructionsInInput?: boolean;
+	/** Replay only: emit and index the developer items backed by persisted section patches. */
+	sectionUpdates?: Map<number, ResponsesInputMessageItem>;
 };
 
 export type ResponsesParityReport = {
@@ -163,6 +167,15 @@ export function serializeMessagesToCompactRequest<TApi extends Api>(args: {
 	};
 }
 
+function isSectionUpdate(message: SystemMessage): boolean {
+	if (message.content !== "" || !message.sections) return false;
+	const sections = Object.entries(message.sections);
+	// Pi diffs updated sections first, then any removals (null) in the same patch.
+	return typeof sections[0]?.[1] === "string" && sections.every(([name, value]) =>
+		/^[a-z][a-z0-9_-]*$/.test(name) && (value === null || (typeof value === "string" && value.length > 0)),
+	);
+}
+
 export function serializeMessagesToResponsesInput<TApi extends Api>(
 	model: Model<TApi>,
 	messages: AgentMessage[],
@@ -205,11 +218,13 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 			continue;
 		}
 
-		// Pi session contexts can contain roles this serializer does not model
-		// (e.g. persisted `system` prompt messages whose `content` is a plain
-		// string). They carry no tool output, and the compact request already
-		// receives the system prompt via `instructions`, so skip them instead of
-		// mis-serializing them as tool results.
+		// Compact requests get the current prompt via instructions. For replay, mirror
+		// only Pi's structured section changes, never free-form system instructions.
+		if (options.sectionUpdates && message.role === "system" && isSectionUpdate(message)) {
+			const item = { role: "developer", content: sanitizeSurrogates(renderSystemMessageUpdate(message)) } as const;
+			options.sectionUpdates.set(input.length, item);
+			input.push(item);
+		}
 		messageIndex++;
 	}
 

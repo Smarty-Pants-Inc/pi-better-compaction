@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { Api, Model } from "@earendil-works/pi-ai";
+import type { Api, Model, OpenAIResponsesCompat } from "@earendil-works/pi-ai";
 import type {
 	BranchSummaryEntry,
 	CustomMessageEntry,
@@ -348,15 +348,15 @@ function clonePreambleItem(item: ResponsesPreambleItem): ResponsesPreambleItem {
 
 export function extractFreshAuthoritativePreamble(
 	payload: ResponsesCompatibleRequestPayload,
+	sectionUpdates?: ReadonlyMap<number, ResponsesInputMessageItem>,
 ): FreshAuthoritativePreamble | undefined {
 	if (payload.instructions !== undefined && typeof payload.instructions !== "string") {
 		return undefined;
 	}
 
-	// Developer/system items in Pi's Responses payload are prompt-level instructions,
-	// not transcript entries from session history. Preserve them in the same leading
-	// or trailing position that Pi authored so provider-added suffix prompts like
-	// GPT-5's trailing developer "# Juice: 0 !important" survive replay unchanged.
+	// Preserve prompt-level instructions on either edge, including provider suffixes.
+	// An interior instruction must exactly match a persisted tail update at this
+	// history offset. Callers without a verified tail (e.g. affinity recovery) refuse it.
 	let leadingBoundary = 0;
 	while (leadingBoundary < payload.input.length && isPromptEnvelopeItem(payload.input[leadingBoundary])) {
 		leadingBoundary += 1;
@@ -368,7 +368,8 @@ export function extractFreshAuthoritativePreamble(
 	}
 
 	for (let index = leadingBoundary; index < trailingBoundary; index++) {
-		if (isPromptEnvelopeItem(payload.input[index])) {
+		const item = payload.input[index];
+		if (isPromptEnvelopeItem(item) && !areEquivalentValues(item, sectionUpdates?.get(index - leadingBoundary))) {
 			return undefined;
 		}
 	}
@@ -482,12 +483,14 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 		};
 	}
 
-	const freshPreamble = extractFreshAuthoritativePreamble(args.payload);
-	if (!freshPreamble) {
-		return {
-			ok: false,
-			reason: "unsupported-instructions",
-		};
+	// Pi can also collapse all prompt changes into the head. In that case
+	// preserve the existing replay path, even when the branch contains patches.
+	const edgePreamble = extractFreshAuthoritativePreamble(args.payload);
+	const compat = args.model.compat as OpenAIResponsesCompat | undefined;
+	const canReplayDeveloperUpdates = args.model.reasoning && compat?.supportsDeveloperRole !== false &&
+		compat?.supportsMidConvoSystemMessages !== false;
+	if (!edgePreamble && !canReplayDeveloperUpdates) {
+		return { ok: false, reason: "unsupported-instructions" };
 	}
 
 	const newerCompactionEntry = args.branchEntries
@@ -510,14 +513,21 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 
 	const preCompactionEntries = args.branchEntries.slice(firstKeptEntryIndex, boundaryIndex);
 	const postCompactionEntries = args.branchEntries.slice(boundaryIndex + 1);
-	const preCompactionKeptMessages = collectReplayMessages(preCompactionEntries);
+	// Pi folds earlier system messages into the checkpoint, even in the kept range.
+	const preCompactionKeptMessages = collectReplayMessages(preCompactionEntries)
+		.filter((message) => message.role !== "system");
 	const postCompactionTailMessages = collectReplayMessages(postCompactionEntries);
 	const compactionSummaryMessage = createCompactionSummaryAgentMessage(args.compactionEntry);
+	const sectionUpdates = edgePreamble ? undefined : new Map<number, ResponsesInputMessageItem>();
 	const serializedPiHistoryInput = serializeMessagesToResponsesInput(args.model, [
 		compactionSummaryMessage,
 		...preCompactionKeptMessages,
 		...postCompactionTailMessages,
-	]);
+	], { sectionUpdates });
+	const freshPreamble = edgePreamble ?? extractFreshAuthoritativePreamble(args.payload, sectionUpdates);
+	if (!freshPreamble) {
+		return { ok: false, reason: "unsupported-instructions" };
+	}
 	const originalPiReplayInput: Array<ResponsesInputItem | ResponsesPreambleItem> = [
 		...freshPreamble.leadingInput,
 		...serializedPiHistoryInput,
