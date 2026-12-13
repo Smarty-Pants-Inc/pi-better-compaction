@@ -9,6 +9,7 @@ import type {
 	TurnEndEvent,
 	TurnEndEventResult,
 } from "@earendil-works/pi-coding-agent";
+import type { Message } from "@earendil-works/pi-ai";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import {
 	ANTHROPIC_BLOCK_REJECTED_ENTRY,
@@ -39,18 +40,23 @@ import { writeDebugArtifact } from "./debug";
 import { findLatestCompactionEntry, resolveLatestNativeCompactionEntry } from "./details-store";
 import { runNativeFallbackCompaction } from "./native-fallback";
 import {
+	alignPrunedInput,
+	collectLiveTailMessages,
+	extractFreshAuthoritativePreamble,
 	rewriteResponsesPayloadWithNativeReplay,
 	serializeLiveTailToResponsesInput,
 } from "./payload-rewrite";
 import { getCompactionRequestExtras, rememberRequestContext } from "./request-context-cache";
-import { buildRetainedMessages } from "./retained-messages";
+import { compactFittingPrefix, estimateInput, InputBoundary, inputLimit, refusedBeforeOutput, sizeRequest } from "./fitting-prefix";
 import {
 	isResponsesCompatiblePayload,
+	isSupportedApi,
+	type ResponsesCompatibleRequestPayload,
 	normalizeBaseUrl,
 	resolveNativeCompactionEnvironment,
 	type NativeCompactionRuntime,
 } from "./runtime";
-import { serializeMessagesToCompactRequest, type NativeCompactionRequestBody, type ResponsesInputItem } from "./serializer";
+import { serializeMessagesToCompactRequest, serializeMessagesToResponsesInput, type NativeCompactionRequestBody, type ResponsesInputItem } from "./serializer";
 import {
 	ANTHROPIC_COMPACTION_STRATEGY,
 	createNativeCompactionDetails,
@@ -83,6 +89,8 @@ export type ExtensionRuntimeDependencies = {
 
 /** Per-registration state shared by the provider request and response hooks. */
 type RuntimeState = {
+	pendingInline?: NativeCompactionDetails;
+	measuring?: boolean;
 	getThinkingLevel?: () => ThinkingLevel | undefined;
 	/** Compaction entry whose block the in-flight provider request carries. */
 	pendingAnthropicReplay?: string;
@@ -401,7 +409,9 @@ async function runResponsesV2Compact(
 	runtime: NativeCompactionRuntime,
 	dependencies: ExtensionRuntimeDependencies,
 	branchEntries: readonly SessionEntry[] = ctx.sessionManager.getBranch(),
+	inline?: { history: unknown[]; frame: number },
 ): Promise<ResponsesCompactOutcome> {
+	let starts = new Map<number, Message>();
 	const instructions = buildCompactionInstructions(ctx.getSystemPrompt(), event.customInstructions);
 	const latestNativeCompaction = resolveReplayableNativeCompaction(branchEntries, {
 		provider: runtime.provider,
@@ -418,34 +428,30 @@ async function runResponsesV2Compact(
 	let requestSource: "session-context" | "non-native-session-context" | "latest-native-replay";
 	let request: NativeCompactionRequestBody;
 	if (latestNativeCompaction.ok) {
-		const liveTailEntries = branchEntries.slice(latestNativeCompaction.index + 1);
 		requestSource = "latest-native-replay";
-		const input: ResponsesInputItem[] = [
-			...(cloneOpaqueWindow(latestNativeCompaction.entry.details.compactedWindow) as ResponsesInputItem[]),
-			...serializeLiveTailToResponsesInput({ model: runtime.currentModel, entries: liveTailEntries }),
-		];
-		request = {
-			model: runtime.currentModel.id,
-			input,
-			instructions,
-		};
+		const { entry, index } = latestNativeCompaction;
+		const from = entry.details.keepResponse ? branchEntries.findIndex(item => item.id === entry.firstKeptEntryId) : index + 1;
+		if (from < 0) throw new InputBoundary();
+		const live = collectLiveTailMessages(branchEntries.slice(from).filter(item => item.id !== entry.id));
+		const tail = serializeMessagesToResponsesInput(runtime.currentModel, live, { messageStarts: starts });
+		const previous = cloneOpaqueWindow(entry.details.compactedWindow) as ResponsesInputItem[];
+		starts = new Map([...starts].map(([i, message]) => [previous.length + i, message]));
+		request = { model: runtime.currentModel.id, input: [...previous, ...tail], instructions };
 	} else if (
 		latestNativeCompaction.reason === "no-compaction" ||
-		// The gateway cannot use the retired signed item; recompact from the branch transcript it summarized.
 		latestNativeCompaction.reason === "affinity-retired" ||
 		canCompactFromSummary(latestNativeCompaction.latestCompaction) ||
-		(latestNativeCompaction.reason === "latest-compaction-not-native" &&
-			config.allowCompactionContinuityBreak)
+		(latestNativeCompaction.reason === "latest-compaction-not-native" && config.allowCompactionContinuityBreak)
 	) {
 		requestSource =
 			latestNativeCompaction.reason === "no-compaction" ? "session-context" : "non-native-session-context";
 		request = serializeMessagesToCompactRequest({
 			model: runtime.currentModel,
-			messages:
-				latestNativeCompaction.reason === "affinity-retired"
-					? buildAffinityRetiredSessionMessages(branchEntries, runtime.currentModel)
-					: buildSessionMessages(ctx),
+			messages: latestNativeCompaction.reason === "affinity-retired"
+				? buildAffinityRetiredSessionMessages(branchEntries, runtime.currentModel)
+				: buildSessionMessages(ctx),
 			instructions,
+			messageStarts: starts,
 		});
 	} else {
 		writeDebugArtifact(
@@ -471,15 +477,37 @@ async function runResponsesV2Compact(
 		request = { ...request, ...extras };
 	}
 
-	const v2Result = await dependencies.executeV2Compaction({
-		runtime,
-		request,
-		signal: event.signal,
-		settings: config,
-		context: ctx,
+	if (inline) {
+		// Never replace history we cannot reconcile with the host. Keep the
+		// provider's actual projected outputs, including any retained spill paths.
+		if (!alignPrunedInput(inline.history, request.input)) throw new InputBoundary();
+		request.input = inline.history as ResponsesInputItem[];
+	}
+	let recovery = false;
+	if (event.reason === "overflow" && event.willRetry) {
+		for (let i = branchEntries.length - 1; i >= 0; i--) {
+			const entry = branchEntries[i]!;
+			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+			if (entry.message.stopReason === "error") {
+				if (!refusedBeforeOutput(entry.message)) throw new InputBoundary();
+				recovery = true;
+			}
+			break;
+		}
+	}
+	const fitted = await compactFittingPrefix({
+		ctx, model: runtime.currentModel, request, starts,
+		maxItemTokens: config.retainedMessageMaxItemTokens,
+		tokensBefore: event.preparation.tokensBefore,
+		forcePrefix: !!inline || recovery,
+		replayFrame: inline?.frame,
+		execute: (prefix, split) => dependencies.executeV2Compaction({
+			runtime, request: prefix, signal: event.signal, settings: config, context: ctx,
+			...(split ? { maxRetries: 0 } : {}),
+		}),
 	});
-
-	if (!v2Result.ok) {
+	if (!fitted.ok) {
+		const v2Result = fitted.failure;
 		writeDebugArtifact(
 			"compaction-event",
 			{
@@ -494,9 +522,7 @@ async function runResponsesV2Compact(
 		return v2Result.reason === "aborted" ? { outcome: "aborted" } : { outcome: "failed" };
 	}
 
-	// Build compacted window: retained messages + compaction blob.
-	const retainedMessages = buildRetainedMessages(request.input, undefined, config.retainedMessageMaxItemTokens);
-	const compactedWindow = [...retainedMessages, v2Result.compactionItem];
+	const { result: v2Result, window: compactedWindow } = fitted;
 
 	let details: NativeCompactionDetails;
 	try {
@@ -527,6 +553,7 @@ async function runResponsesV2Compact(
 			config,
 			ctx,
 		);
+		if (fitted.split) throw new InputBoundary();
 		return { outcome: "failed" };
 	}
 
@@ -545,10 +572,11 @@ async function runResponsesV2Compact(
 			api: runtime.api,
 			model: runtime.model,
 			requestSource,
-			requestInputItems: request.input.length,
+			requestInputItems: fitted.end,
+			tailItems: request.input.length - fitted.end,
 			requestExtras: extras ? Object.keys(extras) : [],
 			compactResponseId: v2Result.responseId,
-			retainedMessageCount: retainedMessages.length,
+			retainedMessageCount: fitted.retained,
 			compactedItems: compactedWindow.length,
 			usage: v2Result.usage,
 			firstKeptEntryId: event.preparation.firstKeptEntryId,
@@ -693,11 +721,10 @@ async function handleSessionBeforeCompact(
 	ctx: ExtensionContext,
 	dependencies: ExtensionRuntimeDependencies,
 	state: RuntimeState = {},
+	claimed?: ExtensionConfig,
 ) {
-	const { config } = dependencies.loadExtensionConfig();
-	if (!config.enabled) {
-		return undefined;
-	}
+	const config = claimed ?? dependencies.loadExtensionConfig().config;
+	if (!config.enabled) return undefined;
 
 	writeDebugArtifact(
 		"compaction-event",
@@ -772,6 +799,9 @@ async function handleSessionBeforeCompact(
 			ctx,
 		);
 	}
+
+	if (claimed || (event.reason === "overflow" && event.willRetry && config.compactionVersion === "v2" &&
+		ctx.model && isSupportedApi(ctx.model.api) && config.responsesCompactApis.includes(ctx.model.api))) throw new InputBoundary();
 
 	// Branch 2: run pi's native compaction method with the configured model.
 	const fallback = await dependencies.runNativeFallbackCompaction({
@@ -867,6 +897,55 @@ function rewriteAnthropicRequest(
 	return rewritten;
 }
 
+function refuseInput(ctx: ExtensionContext, error: unknown): void {
+	const calls = error instanceof InputBoundary && error.calls.length ? ` (calls: ${error.calls.join(", ")})` : "";
+	notifyWarning(ctx, `Request blocked: native compaction could not safely fit the input${calls}. ` +
+		"Your message and results are saved. Do not repeat tool calls. Use a larger context model or /tree before this input and send smaller parts.");
+	ctx.abort();
+}
+
+// Pi can be below its trigger even when the complete request cannot fit.
+// This hook cannot append a checkpoint. Send the verified window now and
+// commit it at the first public boundary, turn_end, keeping the reply live.
+async function preflight(
+	payload: ResponsesCompatibleRequestPayload,
+	runtime: NativeCompactionRuntime,
+	branch: readonly SessionEntry[],
+	ctx: ExtensionContext,
+	config: ExtensionConfig,
+	dependencies: ExtensionRuntimeDependencies,
+	state: RuntimeState,
+) {
+	const model = runtime.currentModel;
+	if (config.compactionVersion !== "v2" || !Number.isFinite(inputLimit(model))) return payload;
+	try {
+		const { action, tokens: tokensBefore } = sizeRequest(payload, model, branch);
+		state.measuring = action === "measure";
+		if (action === "send" || action === "measure") return payload;
+		if (action === "block") throw new InputBoundary();
+		const preamble = extractFreshAuthoritativePreamble(payload);
+		if (!preamble) throw new InputBoundary();
+		const { leadingInput, trailingInput } = preamble;
+		const history = payload.input.slice(leadingInput.length, payload.input.length - trailingInput.length);
+		const frame = estimateInput({ ...payload, input: [...leadingInput, ...trailingInput] });
+		const event = {
+			type: "session_before_compact", branchEntries: branch,
+			preparation: { firstKeptEntryId: branch.at(-1)?.id, tokensBefore },
+			signal: ctx.signal ?? new AbortController().signal,
+		} as SessionBeforeCompactEvent;
+		const result = await runResponsesV2Compact(event, ctx, config, runtime, dependencies, branch, { history, frame });
+		if (result.outcome !== "success" || !result.compaction.details) throw new InputBoundary();
+		const details = result.compaction.details;
+		const rewritten = { ...payload, input: [...leadingInput, ...details.compactedWindow, ...trailingInput] };
+		if (estimateInput(rewritten) >= inputLimit(model)) throw new InputBoundary();
+		state.pendingInline = { ...details, keepResponse: true };
+		return rewritten;
+	} catch (error) {
+		refuseInput(ctx, error);
+		return { ...payload, input: [] };
+	}
+}
+
 async function handleBeforeProviderRequest(
 	event: BeforeProviderRequestEvent,
 	ctx: ExtensionContext,
@@ -947,7 +1026,8 @@ async function handleBeforeProviderRequest(
 			config,
 			ctx,
 		);
-		return undefined;
+		const checked = await preflight(payload, runtime, branchEntries, ctx, config, dependencies, state);
+		return checked === payload ? undefined : checked;
 	}
 
 	const latestNativeCompactionEntry = latestNativeCompaction.entry;
@@ -1041,7 +1121,7 @@ async function handleBeforeProviderRequest(
 		ctx,
 	);
 
-	return rewrite.rewrittenPayload;
+	return preflight(rewrite.rewrittenPayload, runtime, branchEntries, ctx, config, dependencies, state);
 }
 
 // An opaque window has no recoverable transcript: /compact would make its loss permanent.
@@ -1270,9 +1350,41 @@ export function registerExtensionRuntime(
 		}
 	});
 
-	pi.on("session_before_compact", (event, ctx) =>
-		handleSessionBeforeCompact(event, ctx, dependencies, state),
-	);
+	// Some hosts clone the event per observer, but preserve AbortSignal identity.
+	// Claim synchronously, pin the decision for this invocation only, and never
+	// let a claimed failure fall through to a local summary.
+	const claims = new WeakMap<AbortSignal, ExtensionConfig>();
+	function offer(data: unknown) {
+		try {
+			const request = data as {
+				ctx?: ExtensionContext; event?: SessionBeforeCompactEvent;
+				model?: ExtensionContext["model"]; signal?: AbortSignal; claim?: () => void;
+			};
+			const model = request?.ctx?.model ?? request?.model;
+			const signal = request?.event?.signal ?? request?.signal;
+			if (!model?.id || !model.provider || !signal || typeof request.claim !== "function" ||
+				!isSupportedApi(model.api) || !normalizeBaseUrl(model.baseUrl)) return;
+			const { config } = dependencies.loadExtensionConfig();
+			if (!config.enabled || config.compactionVersion !== "v2" || !config.responsesCompactApis.includes(model.api)) return;
+			claims.set(signal, config);
+			request.claim();
+		} catch { /* Optional synchronous host query: never disrupt event dispatch. */ }
+	}
+	pi.events?.on?.("pi:private-native-compaction:v1", offer);
+	pi.events?.on?.("pi:native-overflow-eligible:v1", offer);
+	pi.on("session_before_compact", async (event, ctx) => {
+		const claimed = claims.get(event.signal);
+		claims.delete(event.signal);
+		try {
+			const result = await handleSessionBeforeCompact(event, ctx, dependencies, state, claimed);
+			if (claimed && !result?.compaction && !event.signal.aborted) throw new InputBoundary();
+			return result;
+		} catch (error) {
+			if (!claimed && !(error instanceof InputBoundary) && event.reason !== "overflow") throw error;
+			refuseInput(ctx, error);
+			return { cancel: true };
+		}
+	});
 	pi.on("before_provider_request", (event, ctx) => {
 		// Any new request, including a queued follow-up, already serves as the resend.
 		state.resendAfterBlockRejection = false;
@@ -1288,10 +1400,29 @@ export function registerExtensionRuntime(
 		if (event.status !== 409) state.pendingResponsesReplay = undefined;
 	});
 	pi.on("before_agent_start", () => {
+		state.measuring = false;
+		state.pendingInline = undefined;
 		state.affinityRecoveryUsed = false;
 		return undefined;
 	});
 	pi.on("turn_end", (event, ctx) => {
+		const measuring = state.measuring;
+		state.measuring = false;
+		if (measuring && event.message.role === "assistant" && event.message.stopReason === "error" &&
+			(event.toolResults.length || !refusedBeforeOutput(event.message))) {
+			notifyWarning(ctx, "Request blocked: no confirmed input refusal before output. The message is saved. " +
+				"Check the last turn and tool effects before continuing; nothing was retried.");
+			ctx.abort();
+			return undefined;
+		}
+		const inline = state.pendingInline;
+		state.pendingInline = undefined;
+		if (inline && event.messageEntryId) {
+			return { entries: [{
+				type: "compaction", summary: NATIVE_COMPACTION_FALLBACK_SUMMARY,
+				firstKeptEntryId: event.messageEntryId, details: inline,
+			}] };
+		}
 		const responsesReplay = state.pendingResponsesReplay;
 		state.pendingResponsesReplay = undefined;
 		const compactionEntryId = state.pendingAnthropicReplay;

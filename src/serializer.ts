@@ -116,6 +116,8 @@ export type NativeCompactionRequestBody = {
 export type SerializeResponsesMessagesOptions = {
 	instructions?: string;
 	includeInstructionsInInput?: boolean;
+	/** Native prefix planning: all items emitted by one message share one boundary. */
+	messageStarts?: Map<number, Message>;
 	/** Replay only: emit and index the developer items backed by persisted section patches. */
 	sectionUpdates?: Map<number, ResponsesInputMessageItem>;
 	/** Parity comparison only: match older Pi's readable foreign thinking items. */
@@ -160,10 +162,11 @@ export function serializeMessagesToCompactRequest<TApi extends Api>(args: {
 	model: Model<TApi>;
 	messages: AgentMessage[];
 	instructions: string;
+	messageStarts?: Map<number, Message>;
 }): NativeCompactionRequestBody {
 	return {
 		model: args.model.id,
-		input: serializeMessagesToResponsesInput(args.model, args.messages),
+		input: serializeMessagesToResponsesInput(args.model, args.messages, { messageStarts: args.messageStarts }),
 		instructions: sanitizeSurrogates(args.instructions),
 	};
 }
@@ -184,6 +187,9 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 ): ResponsesInputItem[] {
 	const llmMessages = convertToLlm(messages);
 	const transformedMessages = transformMessagesForResponses(llmMessages);
+	// Stub results inserted by the compatibility serializer must not authorize
+	// a prefix cut: only real projected results close a pending call group.
+	const original = options.messageStarts && new Set(llmMessages);
 	const input: ResponsesInputItem[] = [];
 
 	if (options.includeInstructionsInInput && options.instructions) {
@@ -195,6 +201,7 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 
 	let messageIndex = 0;
 	for (const message of transformedMessages) {
+		if (original?.has(message)) options.messageStarts?.set(input.length, message);
 		if (message.role === "user") {
 			const item = serializeUserMessage(message, model);
 			if (item) input.push(item);
@@ -228,6 +235,7 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 		}
 	}
 
+	options.messageStarts?.delete(input.length); // A skipped final message emitted no items.
 	return input;
 }
 

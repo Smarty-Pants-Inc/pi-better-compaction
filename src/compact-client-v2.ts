@@ -38,6 +38,8 @@ export type V2CompactionSuccess = {
 
 export type V2CompactionFailureReason =
 	| "aborted"
+	| "context-too-large"
+	| "uncertain-output"
 	| "network-error"
 	| "non-2xx"
 	| "no-compaction-output"
@@ -74,6 +76,12 @@ const COPILOT_COMPACTION_OUTPUT_CEILING = 20_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+// A rejected input will not become smaller by retrying the same request. Use
+// the structured provider code, not a substring of an arbitrary error message.
+function isContextRejection(error: unknown): boolean {
+	return isRecord(error) && (error.code === "context_too_large" || error.code === "context_length_exceeded");
 }
 
 function isCompactionItem(item: unknown): item is CompactionItem {
@@ -119,6 +127,8 @@ async function collectStreamOutput(response: Response, signal?: AbortSignal): Pr
 	let createdAt: string | undefined;
 	let usage: V2CompactionUsage | undefined;
 	let serverError: string | undefined;
+	let sawOutput = false;
+	let completed = false;
 
 	const reader = body.getReader();
 	const decoder = new TextDecoder();
@@ -157,6 +167,9 @@ async function collectStreamOutput(response: Response, signal?: AbortSignal): Pr
 
 				const eventType = event.type;
 
+				if (typeof eventType === "string" && (eventType.startsWith("response.output_") || eventType.endsWith(".delta"))) {
+					sawOutput = true;
+				}
 				if (eventType === "response.output_item.done") {
 					const item = event.item;
 					if (isCompactionItem(item)) {
@@ -170,6 +183,7 @@ async function collectStreamOutput(response: Response, signal?: AbortSignal): Pr
 				}
 
 				if (eventType === "response.completed") {
+					completed = true;
 					const resp = event.response;
 					if (isRecord(resp)) {
 						responseId = typeof resp.id === "string" ? resp.id : undefined;
@@ -182,7 +196,9 @@ async function collectStreamOutput(response: Response, signal?: AbortSignal): Pr
 				}
 
 				if (eventType === "response.failed" || eventType === "error") {
-					const errorObj = event.error ?? event;
+					const errorObj = event.error ?? (isRecord(event.response) ? event.response.error : undefined) ?? event;
+					if (sawOutput || (isRecord(event.response) && event.response.usage)) return { ok: false, reason: "uncertain-output" };
+					if (isContextRejection(errorObj)) return { ok: false, reason: "context-too-large" };
 					serverError = isRecord(errorObj)
 						? (typeof errorObj.message === "string" ? errorObj.message : JSON.stringify(errorObj))
 						: String(errorObj);
@@ -194,6 +210,7 @@ async function collectStreamOutput(response: Response, signal?: AbortSignal): Pr
 		if (signal?.aborted || isAbortError(error)) {
 			return { ok: false, reason: "aborted" as const };
 		}
+		if (sawOutput) return { ok: false, reason: "uncertain-output" };
 		return { ok: false, reason: "stream-parse-error", errorMessage: error instanceof Error ? error.message : String(error) };
 	} finally {
 		// Completion is terminal even when a gateway keeps the HTTP body open.
@@ -201,6 +218,7 @@ async function collectStreamOutput(response: Response, signal?: AbortSignal): Pr
 		try { reader.releaseLock(); } catch { /* noop */ }
 	}
 
+	if (sawOutput && !completed) return { ok: false, reason: "uncertain-output" };
 	if (serverError) {
 		return { ok: false, reason: "stream-parse-error", errorMessage: serverError };
 	}
@@ -260,6 +278,9 @@ async function executeV2Attempt(
 			if (text.trim()) {
 				try {
 					const json = JSON.parse(text);
+					if (isRecord(json) && isContextRejection(json.error ?? json)) {
+						return { response, failure: { ok: false, reason: "context-too-large", status: response.status } };
+					}
 					errorMessage = isRecord(json) && isRecord(json.error) && typeof json.error.message === "string"
 						? json.error.message
 						: text;

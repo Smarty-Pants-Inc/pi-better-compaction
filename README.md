@@ -8,7 +8,7 @@ A [pi](https://github.com/nicepkg/pi) extension that upgrades context compaction
 2. **Anthropic Messages API** uses Anthropic's on-demand server-side compaction (beta `compact-2026-09-04`) and replays the signed compaction block.
 3. **All other APIs** (Gemini, etc.) can run pi's built-in compaction with a **dedicated cheaper/faster model**, so summarization doesn't consume quota on your primary model.
 
-Everything fails open — if any step cannot proceed, pi's default compaction takes over.
+Ordinary unsupported compaction paths fall back to Pi. A claimed native operation or an unsafe Responses input instead stops with a warning if it cannot be compacted without losing history.
 
 ## Install
 
@@ -103,6 +103,8 @@ When pi triggers compaction (`session_before_compact`):
 
 1. **Responses API detected** → run native compaction (V2 or V1 per config):
    - **V2**: streams a request with `compaction_trigger` to `/responses`; the API returns an encrypted compaction blob. Retained user/developer messages + blob form the compacted context.
+   - If the V2 input would exceed the model window minus its output allowance, compact the largest fitting complete prefix. Keep the last assistant tool-call group and all its results together after the server checkpoint. A single result too large to replay is retained beside the session in a private, paged JSONL file; the matching result gives the absolute path and reading instructions. Keep these files with the session.
+   - When no usage measurement is available and Pi's estimates disagree about fit, the ordinary request can proceed once. Only a confirmed input refusal before any output permits one smaller native recovery. If there is no safe cut, the message stays in the session: use a larger model or branch with `/tree` and send smaller parts. Do not repeat completed tool calls.
    - **V1**: POSTs to `/responses/compact`; receives an opaque compacted window.
    - If the latest compaction is a readable Pi or Anthropic summary, native compaction starts from the summary and the messages Pi still shows the model. It does not resend the replaced history or the signed Anthropic block.
    - On success, the compacted window is stored and replayed on subsequent requests via `before_provider_request`.

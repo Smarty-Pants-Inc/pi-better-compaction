@@ -304,6 +304,7 @@ function createContext(args: {
 }
 
 async function loadHookHarness(options: HookHarnessOptions = {}): Promise<{
+	offers: Map<string, (data: unknown) => void>;
 	sessionBeforeCompact: HookHandler;
 	beforeProviderRequest: HookHandler;
 	compactCalls: Array<Record<string, unknown>>;
@@ -317,8 +318,10 @@ async function loadHookHarness(options: HookHarnessOptions = {}): Promise<{
 	const fallbackCalls: Array<Record<string, unknown>> = [];
 
 	const handlers = new Map<string, HookHandler>();
+	const offers = new Map<string, (data: unknown) => void>();
 	registerExtensionRuntime(
 		{
+			events: { on: (name: string, handle: (data: unknown) => void) => offers.set(name, handle) },
 			on: (eventName: string, handler: HookHandler) => {
 				handlers.set(eventName, handler);
 			},
@@ -377,6 +380,7 @@ async function loadHookHarness(options: HookHarnessOptions = {}): Promise<{
 	}
 
 	return {
+		offers,
 		sessionBeforeCompact,
 		beforeProviderRequest,
 		compactCalls,
@@ -1490,6 +1494,61 @@ test("V2 compaction success returns compactedWindow with retained messages + blo
 	const lastItem = details.compactedWindow[details.compactedWindow.length - 1] as Record<string, unknown>;
 	expect(lastItem.type).toBe("compaction");
 	expect(lastItem.encrypted_content).toBe("encrypted-blob");
+});
+
+test.each(["pi:private-native-compaction:v1", "pi:native-overflow-eligible:v1"])(
+	"%s: claimed failure vetoes both summary fallbacks, even with isolated events",
+	async channel => {
+		const { offers, sessionBeforeCompact, fallbackCalls } = await loadHookHarness();
+		const user = createUserEntry("u", "Keep this instruction");
+		const order: string[] = [];
+		const ctx = {
+			...createContext({ branchEntries: [user] }), hasUI: true,
+			ui: { notify: (_text: string, level: string) => order.push(level) },
+			abort: () => order.push("abort"),
+		};
+		const signal = new AbortController().signal;
+		const event = { signal, preparation: { firstKeptEntryId: "u", tokensBefore: 10, messagesToSummarize: [], turnPrefixMessages: [] } };
+		offers.get(channel)!({ ctx, event, model: ctx.model, signal, reason: "threshold", claim: () => order.push("claim") });
+		expect(order).toEqual(["claim"]);
+		expect(await sessionBeforeCompact({ ...event }, ctx)).toEqual({ cancel: true });
+		expect(order).toEqual(["claim", "warning", "abort"]);
+		expect(fallbackCalls).toHaveLength(0);
+	},
+);
+
+test("V2 compacts through the last user, then replays every sibling and its output once", async () => {
+	const { sessionBeforeCompact, beforeProviderRequest, v2CompactCalls } = await loadHookHarness({
+		config: { retainedMessageMaxItemTokens: 100 },
+		v2CompactResult: { ok: true, compactionItem: { type: "compaction", id: "cmp_prefix", encrypted_content: "opaque" } },
+	});
+	const model = { ...defaultModel, contextWindow: 4000, maxTokens: 1000 };
+	const a = createToolCallBlock("call_a", "inspect", { n: 1 });
+	const b = createToolCallBlock("call_b", "inspect", { n: 2 });
+	const branch = [
+		createUserEntry("first", "history".repeat(1000)),
+		createUserEntry("last", "Please inspect both."),
+		createAssistantEntry("assistant", [a, createTextBlock("Both"), b], model, "toolUse"),
+		createToolResultEntry("a", a.id, a.name, "first".repeat(500)),
+		createToolResultEntry("b", b.id, b.name, "second".repeat(400)),
+	];
+	const event = { signal: new AbortController().signal, preparation: {
+		firstKeptEntryId: "assistant", tokensBefore: 3500, messagesToSummarize: [], turnPrefixMessages: [],
+	} };
+	const result = await sessionBeforeCompact(event, createContext({ model, branchEntries: branch })) as {
+		compaction: { details: TestSessionEntry["details"]; summary: string; firstKeptEntryId: string };
+	};
+	expect(v2CompactCalls).toHaveLength(1);
+	const sent = (v2CompactCalls[0]!.request as { input: unknown[] }).input;
+	const serialized = JSON.parse(JSON.stringify(await serializeResponsesInput(model, branch.map(toReplayMessage))));
+	expect(sent).toEqual(serialized.slice(0, 2));
+	const window = result.compaction.details!.compactedWindow;
+	expect(window.slice(-5)).toEqual(serialized.slice(2));
+	expect(window.at(-6)).toMatchObject({ type: "compaction", id: "cmp_prefix" });
+	const entry: TestSessionEntry = { type: "compaction", id: "cp", timestamp: nextTimestamp(), ...result.compaction };
+	const payload = await buildPiReplayPayload({ model, instructions: "instructions", freshPreamble: "fresh", branchEntries: [...branch, entry], compactionEntry: entry });
+	const replay = await beforeProviderRequest({ payload }, createContext({ model, branchEntries: [...branch, entry] })) as { input: unknown[] };
+	expect(replay.input.slice(1)).toEqual(window);
 });
 
 test("V2 failure falls through to configured-model fallback", async () => {
