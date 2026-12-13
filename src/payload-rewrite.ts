@@ -518,21 +518,30 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 		.filter((message) => message.role !== "system");
 	const postCompactionTailMessages = collectReplayMessages(postCompactionEntries);
 	const compactionSummaryMessage = createCompactionSummaryAgentMessage(args.compactionEntry);
-	const sectionUpdates = edgePreamble ? undefined : new Map<number, ResponsesInputMessageItem>();
-	const serializedPiHistoryInput = serializeMessagesToResponsesInput(args.model, [
-		compactionSummaryMessage,
-		...preCompactionKeptMessages,
-		...postCompactionTailMessages,
-	], { sectionUpdates });
-	const freshPreamble = edgePreamble ?? extractFreshAuthoritativePreamble(args.payload, sectionUpdates);
-	if (!freshPreamble) {
-		return { ok: false, reason: "unsupported-instructions" };
+	const history = [compactionSummaryMessage, ...preCompactionKeptMessages, ...postCompactionTailMessages];
+	const projectHistory = (matchLegacyThinking = false) => {
+		const sectionUpdates = edgePreamble ? undefined : new Map<number, ResponsesInputMessageItem>();
+		const input = serializeMessagesToResponsesInput(args.model, history, { sectionUpdates, matchLegacyThinking });
+		const freshPreamble = edgePreamble ?? extractFreshAuthoritativePreamble(args.payload, sectionUpdates);
+		if (!freshPreamble) return undefined;
+		return {
+			freshPreamble,
+			matchLegacyThinking,
+			originalPiReplayInput: [...freshPreamble.leadingInput, ...input, ...freshPreamble.trailingInput],
+		};
+	};
+
+	let projection = projectHistory();
+	// Older Pi adds one assistant item per readable foreign thinking block,
+	// shifting later ids and section offsets. Still require exact alignment below.
+	if (!projection || projection.originalPiReplayInput.length < args.payload.input.length) {
+		const legacy = projectHistory(true);
+		if (legacy?.originalPiReplayInput.length === args.payload.input.length) {
+			projection = legacy;
+		}
 	}
-	const originalPiReplayInput: Array<ResponsesInputItem | ResponsesPreambleItem> = [
-		...freshPreamble.leadingInput,
-		...serializedPiHistoryInput,
-		...freshPreamble.trailingInput,
-	];
+	if (!projection) return { ok: false, reason: "unsupported-instructions" };
+	const { freshPreamble, originalPiReplayInput, matchLegacyThinking } = projection;
 
 	const originalIndices = alignPrunedInput(args.payload.input, originalPiReplayInput);
 	if (!originalIndices) {
@@ -551,9 +560,12 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 	const freshPreambleCount = freshPreamble.leadingInput.length;
 	const trailingPreambleCount = freshPreamble.trailingInput.length;
 	const compactionSummaryCount = serializeMessagesToResponsesInput(args.model, [compactionSummaryMessage]).length;
-	const preCompactionKeptCount = serializeMessagesToResponsesInput(args.model, preCompactionKeptMessages).length;
+	const preCompactionKeptCount = serializeMessagesToResponsesInput(args.model, preCompactionKeptMessages, {
+		matchLegacyThinking,
+	}).length;
 	const tailStartIndex = freshPreambleCount + compactionSummaryCount + preCompactionKeptCount;
 	const tailEndIndex = originalPiReplayInput.length - trailingPreambleCount;
+	// The projection is for comparison only. Preserve Pi's actual live tail verbatim.
 	const actualSlice = (start: number, end: number) => cloneResponsesInputSlice(
 		args.payload.input.filter((_, index) => originalIndices[index] >= start && originalIndices[index] < end),
 	);
