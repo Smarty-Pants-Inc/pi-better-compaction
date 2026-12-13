@@ -462,6 +462,9 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 
 	const preCompactionEntries = args.branchEntries.slice(firstKeptEntryIndex, boundaryIndex);
 	const postCompactionEntries = args.branchEntries.slice(boundaryIndex + 1);
+	// A preflight checkpoint covers the request, not the response that arrived
+	// before turn_end could commit it. Keep that response on the live side.
+	if (args.compactionEntry.details.keepResponse) postCompactionEntries.unshift(...preCompactionEntries.splice(0));
 	// Project both windows together: a context_edit in the tail can target a kept
 	// entry. Split by source, not message count, since an omitted entry emits nothing.
 	const projected = projectReplayBranch(args.branchEntries.slice(firstKeptEntryIndex));

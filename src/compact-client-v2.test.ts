@@ -251,6 +251,17 @@ describe("executeV2Compaction", () => {
 		}
 	});
 
+	test.each(["error", "response.failed", "http"])("%s context rejection is never sent twice", async type => {
+		const error = { type: "invalid_request_error", code: "context_too_large", message: "Request rejected" };
+		const send = mock(async () => type === "http"
+			? Response.json({ error }, { status: 400 })
+			: sseResponse([type === "error" ? { type, error } : { type, response: { error } }]));
+		globalThis.fetch = send as unknown as typeof fetch;
+		const result = await executeV2Compaction({ runtime: createRuntime(), request: createRequest() });
+		expect(result).toMatchObject({ ok: false, reason: "context-too-large" });
+		expect(send).toHaveBeenCalledTimes(1);
+	});
+
 	test("returns non-2xx on HTTP error with error message extraction", async () => {
 		globalThis.fetch = mock(async () =>
 			new Response(JSON.stringify({ error: { message: "Rate limit exceeded" } }), {

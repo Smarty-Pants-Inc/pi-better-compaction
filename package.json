@@ -41,6 +41,7 @@
     "src/debug.ts",
     "src/details-store.ts",
     "src/extension-runtime.ts",
+    "src/fitting-prefix.ts",
     "src/native-fallback.ts",
     "src/payload-rewrite.ts",
     "src/request-context-cache.ts",
