@@ -78,8 +78,11 @@ function responseCompleted(responseId?: string, usage?: Record<string, unknown>,
 	};
 }
 
+// Tests here replace fetch outright; restore it so later files in the same run reach real servers.
+const originalFetch = globalThis.fetch;
 afterEach(() => {
 	mock.restore();
+	globalThis.fetch = originalFetch;
 });
 
 // ── Tests ──────────────────────────────────────────────────────────────

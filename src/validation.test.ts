@@ -2,6 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import type { ThinkingContent } from "@earendil-works/pi-ai";
 import { convertResponsesMessages } from "@earendil-works/pi-ai/api/openai-responses-shared";
 import { buildSessionContext, convertToLlm, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { createCheckpointSummaryGenerator, type GenerateCheckpointSummary } from "./checkpoint-summary";
 import { registerExtensionRuntime } from "./extension-runtime";
 import { inputLimit, refusedBeforeOutput } from "./fitting-prefix";
 import { clearRequestContextCache } from "./request-context-cache";
@@ -73,6 +74,10 @@ type HookHarnessOptions = {
 	config?: Partial<ExtensionConfig>;
 	nativeFallbackResult?: Record<string, unknown>;
 	anthropicCompactResult?: Record<string, unknown>;
+	/** Replaces the stub V2 compaction, e.g. with the real executeV2Compaction. */
+	executeV2?: (args: Record<string, unknown>) => Promise<unknown>;
+	/** Pi's text summary beside a native checkpoint; none when absent. */
+	checkpointSummary?: GenerateCheckpointSummary;
 };
 
 const defaultModel: TestModel = {
@@ -372,6 +377,7 @@ async function loadHookHarness(options: HookHarnessOptions = {}): Promise<{
 			},
 			executeV2Compaction: async (args: Record<string, unknown>) => {
 				v2CompactCalls.push(args);
+				if (options.executeV2) return (await options.executeV2(args)) as never;
 				return (
 					options.v2CompactResult ?? {
 						ok: false,
@@ -379,6 +385,7 @@ async function loadHookHarness(options: HookHarnessOptions = {}): Promise<{
 					}
 				) as never;
 			},
+			...(options.checkpointSummary ? { generateCheckpointSummary: options.checkpointSummary } : {}),
 		},
 	);
 
@@ -1558,6 +1565,370 @@ test.each(["manual", "threshold"])("%s: managed failure is scoped to the invocat
 	expect(await hooks.sessionBeforeCompact({ ...event, signal: stop.signal }, stopped)).toEqual({ cancel: true });
 	expect(hooks.fallbackCalls).toHaveLength(0);
 	expect(aborts).toBe(0);
+});
+
+// The recorded register-loss shape on gpt-6-luna (openai-responses, one native compaction): a made-up decision
+// register early in a session, then large filler. The provider's opaque compaction item does not carry the
+// register, and the newest filler fills the retained-message budget, so without a text summary it is gone.
+const DECISION_REGISTER = "TEST decision register: R1-017=48213; R1-042=90577; R1-063=11408";
+const SUMMARY_FRAME = "The conversation history before this point was compacted into the following summary";
+
+type FakeRequest = { kind: "compaction" | "summary"; model: string; input: unknown[] };
+
+/**
+ * A fake Responses server. compaction_trigger gets an opaque item that carries nothing (or a 400 when refused);
+ * any other request is Pi's summary request, answered with `summary(input)`. Every request is recorded.
+ */
+async function withFakeResponsesServer<T>(
+	options: { refuseCompaction?: boolean; summary?: (input: unknown[]) => string },
+	run: (server: { baseUrl: string; requests: FakeRequest[] }) => Promise<T>,
+): Promise<T> {
+	const requests: FakeRequest[] = [];
+	const sse = (events: unknown[]) => new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+		headers: { "content-type": "text/event-stream" },
+	});
+	const usage = { input_tokens: 100, output_tokens: 20, total_tokens: 120 };
+	const server = Bun.serve({
+		port: 0,
+		async fetch(request) {
+			const { input, model } = await request.json() as { input: unknown[]; model: string };
+			if ((input.at(-1) as { type?: string } | undefined)?.type === "compaction_trigger") {
+				requests.push({ kind: "compaction", model, input });
+				if (options.refuseCompaction) {
+					return new Response(JSON.stringify({ error: { message: "refused", type: "invalid_request_error" } }), {
+						status: 400, headers: { "content-type": "application/json" },
+					});
+				}
+				return sse([
+					{ type: "response.output_item.done", output_index: 0, item: { type: "compaction", id: "cmp_opaque", encrypted_content: "opaque-carries-nothing" } },
+					{ type: "response.completed", response: { id: "resp_cmp", status: "completed", usage } },
+				]);
+			}
+			requests.push({ kind: "summary", model, input });
+			const text = options.summary?.(input) ??
+				`## Decisions\n${JSON.stringify(input).includes(DECISION_REGISTER) ? DECISION_REGISTER : "none"}`;
+			const item = { type: "message", id: "msg_sum", role: "assistant", status: "completed", content: [{ type: "output_text", text, annotations: [] }] };
+			return sse([
+				{ type: "response.created", response: { id: "resp_sum" } },
+				{ type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", content: [] } },
+				{ type: "response.output_text.delta", output_index: 0, content_index: 0, delta: text },
+				{ type: "response.output_item.done", output_index: 0, item },
+				{ type: "response.completed", response: { id: "resp_sum", status: "completed", usage } },
+			]);
+		},
+	});
+	try {
+		return await run({ baseUrl: `http://127.0.0.1:${server.port}/v1`, requests });
+	} finally {
+		server.stop(true);
+	}
+}
+
+function fakeServerModel(baseUrl: string, provider = "cliproxyapi", id = "gpt-6-luna") {
+	return {
+		provider, api: "openai-responses", id, baseUrl, input: ["text"], reasoning: true,
+		contextWindow: 272_000, maxTokens: 128_000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	};
+}
+
+/** The production summary generator and the real V2 client; only Pi's compact() comes from its dist path, because the package entry is mocked in tests. */
+async function productionSummaryHarness(options: HookHarnessOptions = {}) {
+	const { runNativeFallbackCompaction } = await import("./native-fallback");
+	const { executeV2Compaction } = await import("./compact-client-v2");
+	const { compact: piCompact } = await import("../node_modules/@earendil-works/pi-coding-agent/dist/core/compaction/compaction.js");
+	return loadHookHarness({
+		...options,
+		executeV2: (args) => executeV2Compaction(args as never),
+		checkpointSummary: createCheckpointSummaryGenerator((args) => runNativeFallbackCompaction({ ...args, compactFn: piCompact as never })),
+	});
+}
+
+function thresholdEvent(branch: TestSessionEntry[], firstKeptEntryId: string, extra: Record<string, unknown> = {}) {
+	const firstKept = branch.findIndex((entry) => entry.id === firstKeptEntryId);
+	return {
+		type: "session_before_compact", reason: "threshold", willRetry: false,
+		signal: new AbortController().signal, customInstructions: undefined,
+		preparation: {
+			firstKeptEntryId, tokensBefore: 124_132, previousSummary: undefined,
+			messagesToSummarize: branch.slice(0, firstKept).filter((entry) => entry.type === "message").map(toReplayMessage),
+			turnPrefixMessages: [], isSplitTurn: false,
+			fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+			settings: { enabled: true, reserveTokens: 160_000, keepRecentTokens: 20_000 },
+		},
+		...extra,
+	};
+}
+
+type CompactionOutput = { compaction: { summary: string; firstKeptEntryId: string; tokensBefore: number; details: Record<string, unknown> & { compactedWindow: unknown[] } } };
+
+test("register loss on an openai-responses route: Pi's text summary of the compacted range sits beside the opaque item, so the next request still carries the decision register", async () => {
+	await withFakeResponsesServer({}, async ({ baseUrl, requests }) => {
+		const luna = fakeServerModel(baseUrl);
+		const { sessionBeforeCompact, beforeProviderRequest } = await productionSummaryHarness();
+		const branch: TestSessionEntry[] = [
+			createUserEntry("seed", "TEST seed. Save the register, then acknowledge each filler."),
+			createAssistantEntry("seed_ack", [createTextBlock("SEED OK", "final_answer")], luna),
+			createUserEntry("register", DECISION_REGISTER),
+			createAssistantEntry("register_ack", [createTextBlock("REGISTER SAVED", "final_answer")], luna),
+		];
+		for (const n of [1, 2, 3, 4]) {
+			branch.push(
+				createUserEntry(`k${n}`, `TEST filler K${n}\n` + `filler row ${n}; `.repeat(6_000)),
+				createAssistantEntry(`k${n}_ack`, [createTextBlock(`K${n} OK`, "final_answer")], luna),
+			);
+		}
+		const result = await sessionBeforeCompact(thresholdEvent(branch, "k3"), createContext({ branchEntries: branch, model: luna })) as CompactionOutput;
+
+		// The next request, as Pi sends it and the extension rewrites it.
+		const entry: TestSessionEntry = { type: "compaction", id: "cp_register", timestamp: nextTimestamp(), ...result.compaction } as never;
+		const next = [...branch, entry, createUserEntry("recall", "What is the exact value of R1-042?")];
+		const payload = await buildPiReplayPayload({
+			model: luna, instructions: "instructions", freshPreamble: "fresh", branchEntries: next, compactionEntry: entry,
+		});
+		const sent = (await beforeProviderRequest({ payload }, createContext({ branchEntries: next, model: luna })) as { input: unknown[] }).input;
+		const summaryAt = sent.findIndex((item) => JSON.stringify(item).includes(SUMMARY_FRAME));
+		const itemAt = sent.findIndex((item) => (item as { type?: string }).type === "compaction");
+		// Before the fix: the opaque item and the newest filler only, no text summary and no register.
+		expect({ summaryBeforeItem: summaryAt >= 0 && itemAt > summaryAt, register: JSON.stringify(sent).includes(DECISION_REGISTER) })
+			.toEqual({ summaryBeforeItem: true, register: true });
+		expect(sent.slice(1)).toEqual([...result.compaction.details.compactedWindow, sent.at(-1)]);
+
+		// The window: Pi's summary message as Pi shows it, the retained messages, the opaque item.
+		const summary = `## Decisions\n${DECISION_REGISTER}`;
+		const window = result.compaction.details.compactedWindow;
+		const [summaryItem] = await serializeResponsesInput(luna, [{ role: "compactionSummary", summary, tokensBefore: 0, timestamp: 0 }]);
+		expect(window[0]).toEqual(summaryItem);
+		expect(window.at(-1)).toEqual({ type: "compaction", id: "cmp_opaque", encrypted_content: "opaque-carries-nothing" });
+		expect(JSON.stringify(window.slice(1))).not.toContain(DECISION_REGISTER);
+		expect(JSON.stringify(window.slice(1))).toContain("TEST filler K4");
+		expect(result.compaction.details).toMatchObject({ textSummary: true, textSummaryChars: summary.length, textSummaryIndex: 0 });
+		expect(result.compaction.details.textSummaryReason).toBeUndefined();
+		expect(result.compaction.summary).toBe(summary);
+		// The native request is unchanged: the whole history, then the trigger.
+		const native = requests.filter((request) => request.kind === "compaction");
+		expect(native).toHaveLength(1);
+		expect(native[0]!.input).toEqual([
+			...JSON.parse(JSON.stringify(await serializeResponsesInput(luna, branch.map(toReplayMessage)))),
+			{ type: "compaction_trigger" },
+		]);
+		// One summary request, on the current model at the same endpoint, over Pi's summarized and kept messages.
+		const summaries = requests.filter((request) => request.kind === "summary");
+		expect(summaries.map((request) => request.model)).toEqual(["gpt-6-luna"]);
+		expect(JSON.stringify(summaries[0]!.input)).toContain(DECISION_REGISTER);
+		expect(JSON.stringify(summaries[0]!.input)).toContain("TEST filler K4");
+	});
+});
+
+test("a claimed native attempt sends nothing but the native request: no summary, even to a configured compaction model, when native is refused", async () => {
+	await withFakeResponsesServer({ refuseCompaction: true }, async ({ baseUrl, requests }) => {
+		const owned = fakeServerModel(baseUrl, "openai", "gpt-6-luna");
+		const summarizer = fakeServerModel(baseUrl, "other", "summarizer");
+		const { sessionBeforeCompact, fallbackCalls } = await productionSummaryHarness({ config: { compactionModel: "other/summarizer" } });
+		const branch = [
+			createUserEntry("u1", "Older instruction"),
+			createAssistantEntry("a1", [createTextBlock("Done", "final_answer")], owned),
+			createUserEntry("u2", "Newest instruction"),
+			createAssistantEntry("a2", [createTextBlock("Done", "final_answer")], owned),
+		];
+		const lookups: string[] = [];
+		const ctx = createContext({ branchEntries: branch, model: owned, registryModels: [summarizer] });
+		const find = ctx.modelRegistry.find;
+		ctx.modelRegistry.find = (provider: string, id: string) => (lookups.push(`${provider}/${id}`), find(provider, id));
+
+		expect(await sessionBeforeCompact(thresholdEvent(branch, "u2"), ctx)).toEqual({ nativeFailure: "native_refused" });
+		// Outbound: the native request only. The configured model was never even looked up.
+		expect(requests.map((request) => `${request.kind}:${request.model}`)).toEqual(["compaction:gpt-6-luna"]);
+		expect(lookups).toEqual([]);
+		expect(fallbackCalls).toHaveLength(0);
+	});
+});
+
+test("a claimed native attempt that succeeds gets its summary afterwards, on the current model only", async () => {
+	await withFakeResponsesServer({}, async ({ baseUrl, requests }) => {
+		const owned = fakeServerModel(baseUrl, "openai", "gpt-6-luna");
+		const summarizer = fakeServerModel(baseUrl, "other", "summarizer");
+		const { sessionBeforeCompact } = await productionSummaryHarness({ config: { compactionModel: "other/summarizer" } });
+		const branch = [
+			createUserEntry("u1", "Older instruction"),
+			createAssistantEntry("a1", [createTextBlock("Done", "final_answer")], owned),
+			createUserEntry("u2", "Newest instruction"),
+			createAssistantEntry("a2", [createTextBlock("Done", "final_answer")], owned),
+		];
+		const lookups: string[] = [];
+		const ctx = createContext({ branchEntries: branch, model: owned, registryModels: [summarizer] });
+		const find = ctx.modelRegistry.find;
+		ctx.modelRegistry.find = (provider: string, id: string) => (lookups.push(`${provider}/${id}`), find(provider, id));
+
+		const claimed = await sessionBeforeCompact(thresholdEvent(branch, "u2"), ctx) as CompactionOutput;
+		expect(claimed.compaction.details).toMatchObject({ textSummary: true, textSummaryIndex: 0 });
+		// The summary left only after the native item arrived, and went to the current model, not the configured one.
+		expect(requests.map((request) => `${request.kind}:${request.model}`)).toEqual(["compaction:gpt-6-luna", "summary:gpt-6-luna"]);
+		expect(lookups).toEqual([]);
+
+		// Unclaimed, the configured compaction model writes it, as the fallback on that path would.
+		requests.length = 0;
+		const luna = fakeServerModel(baseUrl);
+		const unclaimed = await sessionBeforeCompact(thresholdEvent(branch, "u2"),
+			createContext({ branchEntries: branch, model: luna, registryModels: [summarizer] })) as CompactionOutput;
+		expect(unclaimed.compaction.details).toMatchObject({ textSummary: true });
+		expect(requests.map((request) => request.model).sort()).toEqual(["gpt-6-luna", "summarizer"]);
+	});
+});
+
+test("a text summary never costs the protected newest user message: it is declined, and the message is kept on replay and re-compaction", async () => {
+	// ~40,000 estimated tokens of summary beside a ~30,000-token newest instruction: each fits the 65,536 budget alone.
+	const longSummary = "## Decisions\n" + "S".repeat(160_000);
+	await withFakeResponsesServer({ summary: () => longSummary }, async ({ baseUrl, requests }) => {
+		const luna = fakeServerModel(baseUrl);
+		const { sessionBeforeCompact, beforeProviderRequest } = await productionSummaryHarness();
+		const newest = createUserEntry("u_new", "NEWEST INSTRUCTION " + "n".repeat(120_000));
+		const branch = [
+			createUserEntry("u_old", "Older instruction"),
+			createAssistantEntry("a_old", [createTextBlock("Done", "final_answer")], luna),
+			newest,
+			createAssistantEntry("a_new", [createTextBlock("Working", "final_answer")], luna),
+		];
+		const [newestItem] = await serializeResponsesInput(luna, [toReplayMessage(newest)]);
+		const result = await sessionBeforeCompact(thresholdEvent(branch, "u_new"), createContext({ branchEntries: branch, model: luna })) as CompactionOutput;
+
+		expect(requests.map((request) => request.kind)).toEqual(["compaction", "summary"]);
+		expect(result.compaction.details).toMatchObject({ textSummary: false, textSummaryReason: "over-budget" });
+		expect(result.compaction.summary).toBe(NATIVE_COMPACTION_FALLBACK_SUMMARY);
+		const window = result.compaction.details.compactedWindow;
+		expect(window).toContainEqual(newestItem);
+		expect(JSON.stringify(window)).not.toContain(SUMMARY_FRAME);
+
+		// The next request replays it whole.
+		const entry: TestSessionEntry = { type: "compaction", id: "cp_newest", timestamp: nextTimestamp(), ...result.compaction } as never;
+		const more = createAssistantEntry("a_more", [createTextBlock("Still working", "final_answer")], luna);
+		const next = [...branch, entry, more];
+		const payload = await buildPiReplayPayload({ model: luna, instructions: "instructions", freshPreamble: "fresh", branchEntries: next, compactionEntry: entry });
+		const sent = (await beforeProviderRequest({ payload }, createContext({ branchEntries: next, model: luna })) as { input: unknown[] }).input;
+		expect(sent).toContainEqual(newestItem);
+
+		// A second compaction in the same turn keeps it too.
+		requests.length = 0;
+		const again = await sessionBeforeCompact({
+			...thresholdEvent(next, "a_more"),
+			preparation: { ...thresholdEvent(next, "a_more").preparation, previousSummary: NATIVE_COMPACTION_FALLBACK_SUMMARY, messagesToSummarize: [] },
+		}, createContext({ branchEntries: next, model: luna })) as CompactionOutput;
+		expect(requests.map((request) => request.kind)).toEqual(["compaction", "summary"]);
+		expect(requests[0]!.input).toContainEqual(newestItem);
+		expect(again.compaction.details).toMatchObject({ textSummary: false, textSummaryReason: "over-budget" });
+		expect(again.compaction.details.compactedWindow).toContainEqual(newestItem);
+	});
+});
+
+test("a native compaction whose text summary fails stays native-only, records why, and warns once per reason", async () => {
+	const item = { type: "compaction", id: "cmp_only", encrypted_content: "opaque" };
+	const runs: Array<Record<string, unknown>> = [];
+	const { sessionBeforeCompact, fallbackCalls } = await loadHookHarness({
+		v2CompactResult: { ok: true, compactionItem: item },
+		checkpointSummary: createCheckpointSummaryGenerator(async (args) => {
+			runs.push(args as never);
+			return { ok: false, reason: "compact-failed", errorMessage: "PROVIDER TEXT" };
+		}),
+	});
+	const user = createUserEntry("u", "Keep this instruction");
+	const event = () => ({
+		signal: new AbortController().signal,
+		preparation: {
+			firstKeptEntryId: "u", tokensBefore: 10, messagesToSummarize: [toReplayMessage(user)], turnPrefixMessages: [],
+			previousSummary: NATIVE_COMPACTION_FALLBACK_SUMMARY,
+			settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 },
+		},
+	});
+	const stderr = spyOn(process.stderr, "write").mockImplementation(() => true);
+	const results: CompactionOutput[] = [];
+	let warned: string[] = [];
+	try {
+		for (let i = 0; i < 2; i++) results.push(await sessionBeforeCompact(event(), createContext({ branchEntries: [user] })) as never);
+		warned = stderr.mock.calls.map((call) => String(call[0]));
+	} finally {
+		stderr.mockRestore();
+	}
+	// The native placeholder is never handed to Pi as a summary to update.
+	expect((runs[0]!.event as { preparation: { previousSummary?: string } }).preparation.previousSummary).toBeUndefined();
+	for (const result of results) {
+		expect(result.compaction.details).toMatchObject({ textSummary: false, textSummaryReason: "compact-failed" });
+		expect(result.compaction.details.textSummaryChars).toBeUndefined();
+		expect(result.compaction.details.compactedWindow).toEqual([...await serializeResponsesInput(defaultModel, [toReplayMessage(user)]), item]);
+		expect(result.compaction.summary).toBe(NATIVE_COMPACTION_FALLBACK_SUMMARY);
+	}
+	// The provider's checkpoint is committed, not discarded for a second summary attempt.
+	expect(fallbackCalls).toHaveLength(0);
+	const textWarnings = warned.filter((line) => line.includes("without a text summary"));
+	expect(textWarnings).toEqual(["pi-better-compaction: warning: native compaction kept without a text summary (compact-failed); earlier details rely on the provider's checkpoint\n"]);
+	expect(warned.join("")).not.toContain("PROVIDER TEXT");
+});
+
+test("the text summary takes the retained budget after the newest user message; older messages get what is left", async () => {
+	const item = { type: "compaction", id: "cmp_budget", encrypted_content: "opaque" };
+	const summary = "S".repeat(200_000); // ~50,000 of the 65,536 estimated tokens
+	const { sessionBeforeCompact } = await loadHookHarness({
+		v2CompactResult: { ok: true, compactionItem: item },
+		checkpointSummary: async () => ({ ok: true, summary }),
+	});
+	// Four ~10,000-token messages: all four fit the budget alone, only the newest beside the summary.
+	const branch = [1, 2, 3, 4].map((n) => createUserEntry(`k${n}`, `K${n} ` + "f".repeat(40_000)));
+	const result = await sessionBeforeCompact({
+		signal: new AbortController().signal,
+		preparation: {
+			firstKeptEntryId: "k4", tokensBefore: 10, messagesToSummarize: branch.slice(0, 3).map(toReplayMessage), turnPrefixMessages: [],
+			settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 },
+		},
+	}, createContext({ branchEntries: branch })) as CompactionOutput;
+	const [summaryItem] = await serializeResponsesInput(defaultModel, [{ role: "compactionSummary", summary, tokensBefore: 0, timestamp: 0 }]);
+	const [k4Item] = await serializeResponsesInput(defaultModel, [toReplayMessage(branch[3]!)]);
+	expect(result.compaction.details.compactedWindow).toEqual([summaryItem, k4Item, item]);
+	expect(result.compaction.details).toMatchObject({ textSummary: true, textSummaryIndex: 0, textSummaryChars: 200_000 });
+});
+
+test("a later native compaction updates the previous text summary and does not keep the old one as a retained message", async () => {
+	const item = { type: "compaction", id: "cmp_next", encrypted_content: "opaque-next" };
+	const runs: Array<Record<string, unknown>> = [];
+	const { sessionBeforeCompact, v2CompactCalls } = await loadHookHarness({
+		v2CompactResult: { ok: true, compactionItem: item },
+		checkpointSummary: createCheckpointSummaryGenerator(async (args) => {
+			runs.push(args as never);
+			return {
+				ok: true, model: { provider: defaultModel.provider, id: defaultModel.id },
+				result: { summary: "NEW SUMMARY R1-001=5 R1-002=6", firstKeptEntryId: "u2", tokensBefore: 10, details: {} },
+			} as never;
+		}),
+	});
+	const u1 = createUserEntry("u1", "First instruction");
+	const [u1Item] = await serializeResponsesInput(defaultModel, [toReplayMessage(u1)]);
+	const [oldSummary] = await serializeResponsesInput(defaultModel, [{ role: "compactionSummary", summary: "OLD SUMMARY R1-001=5", tokensBefore: 0, timestamp: 0 }]);
+	const previous = createCompactionEntry({
+		id: "cp1", firstKeptEntryId: u1.id, compactedWindow: [oldSummary, u1Item, { type: "compaction", id: "cmp_prev", encrypted_content: "opaque-prev" }],
+	});
+	previous.summary = "OLD SUMMARY R1-001=5";
+	Object.assign(previous.details!, { textSummary: true, textSummaryChars: 20, textSummaryIndex: 0 });
+	const u2 = createUserEntry("u2", "Second instruction");
+	const a2 = createAssistantEntry("a2", [createTextBlock("Done", "final_answer")]);
+	const result = await sessionBeforeCompact({
+		signal: new AbortController().signal,
+		preparation: {
+			// Pi hands over the previous entry's summary, which is now the text summary.
+			firstKeptEntryId: "u2", tokensBefore: 10, previousSummary: "OLD SUMMARY R1-001=5",
+			messagesToSummarize: [toReplayMessage(u1)], turnPrefixMessages: [],
+			settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 },
+		},
+	}, createContext({ branchEntries: [u1, previous, u2, a2] })) as CompactionOutput;
+
+	// The native request is the previous window and the new history, as before.
+	expect((v2CompactCalls[0]!.request as { input: unknown[] }).input.slice(0, 3)).toEqual(previous.details!.compactedWindow);
+	// Pi updates the previous text summary over the new range: summarized and kept messages.
+	const preparation = (runs[0]!.event as { preparation: { previousSummary?: string; messagesToSummarize: unknown[] } }).preparation;
+	expect(preparation.previousSummary).toBe("OLD SUMMARY R1-001=5");
+	expect(preparation.messagesToSummarize).toEqual([toReplayMessage(u1), toReplayMessage(u2), toReplayMessage(a2)]);
+	const window = result.compaction.details.compactedWindow;
+	const [newSummary] = await serializeResponsesInput(defaultModel, [{ role: "compactionSummary", summary: "NEW SUMMARY R1-001=5 R1-002=6", tokensBefore: 0, timestamp: 0 }]);
+	const [u2Item] = await serializeResponsesInput(defaultModel, [toReplayMessage(u2)]);
+	expect(window).toEqual([newSummary, u1Item, u2Item, item]);
+	expect(result.compaction.details).toMatchObject({ textSummary: true, textSummaryIndex: 0 });
+	expect(result.compaction.summary).toBe("NEW SUMMARY R1-001=5 R1-002=6");
 });
 
 test("#25435: an unmanaged Responses provider keeps its ordinary fallback", async () => {

@@ -477,6 +477,18 @@ export function serializeNativeReplayTail<TApi extends Api>(args: {
 	});
 }
 
+/**
+ * The messages Pi keeps after a pending compaction, as it projects them: from the first kept entry to the leaf.
+ * A native checkpoint replaces them too, so a text summary of the compacted range covers them. Undefined when
+ * the first kept entry is not in the projection.
+ */
+export function collectKeptMessages(entries: readonly SessionEntry[], firstKeptEntryId: string): AgentMessage[] | undefined {
+	const projected = projectReplayBranch(entries).entries;
+	const start = projected.findIndex((entry) => entry.sourceEntry.id === firstKeptEntryId);
+	if (start < 0) return undefined;
+	return projected.slice(start).filter((entry) => entry.sourceEntry.type !== "compaction").flatMap((entry) => entry.messages);
+}
+
 export function collectLiveTailMessages(entries: readonly SessionEntry[]): AgentMessage[] {
 	return projectReplayBranch(entries).messages;
 }
