@@ -36,10 +36,7 @@ import {
 import { writeDebugArtifact } from "./debug";
 import { findLatestCompactionEntry, resolveLatestNativeCompactionEntry } from "./details-store";
 import { runNativeFallbackCompaction } from "./native-fallback";
-import {
-	rewriteResponsesPayloadWithNativeReplay,
-	serializeLiveTailToResponsesInput,
-} from "./payload-rewrite";
+import { collectLiveTailMessages, rewriteResponsesPayloadWithNativeReplay } from "./payload-rewrite";
 import { getCompactionRequestExtras, rememberRequestContext } from "./request-context-cache";
 import { buildRetainedMessages } from "./retained-messages";
 import {
@@ -48,7 +45,12 @@ import {
 	resolveNativeCompactionEnvironment,
 	type NativeCompactionRuntime,
 } from "./runtime";
-import { serializeMessagesToCompactRequest, type NativeCompactionRequestBody, type ResponsesInputItem } from "./serializer";
+import {
+	serializeMessagesToCompactRequest,
+	serializeMessagesToResponsesInput,
+	type NativeCompactionRequestBody,
+	type ResponsesInputItem,
+} from "./serializer";
 import {
 	ANTHROPIC_COMPACTION_STRATEGY,
 	createNativeCompactionDetails,
@@ -61,6 +63,7 @@ import {
 	NATIVE_COMPACTION_STRATEGY_V2,
 	type ExtensionConfig,
 	type NativeCompactionDetails,
+	type NativeCompactionEntry,
 	type NativeCompactionIdentity,
 	type NativeCompactionRequestMeta,
 } from "./types";
@@ -212,6 +215,136 @@ function cloneOpaqueWindow(window: readonly unknown[]): unknown[] {
 	return window.map((item) => structuredClone(item));
 }
 
+/**
+ * The messages Pi prepared for this compaction: the previous summary, when asked for, then
+ * the range Pi summarizes. Earlier session_before_compact handlers may have replaced elements
+ * of these lists (a guard that masks secrets does), so every compaction request is built from
+ * them, never from the session again.
+ */
+function buildPreparedCompactionMessages(
+	event: SessionBeforeCompactEvent,
+	branchEntries: readonly SessionEntry[],
+	includePreviousSummary: boolean,
+): AgentMessage[] {
+	const previous = includePreviousSummary ? findLatestCompactionEntry(branchEntries) : undefined;
+	return [
+		...(previous
+			? [{
+				role: "compactionSummary",
+				summary: previous.summary,
+				tokensBefore: previous.tokensBefore,
+				timestamp: new Date(previous.timestamp).getTime(),
+			} as AgentMessage]
+			: []),
+		...event.preparation.messagesToSummarize,
+		...event.preparation.turnPrefixMessages,
+	];
+}
+
+/**
+ * The prepared messages that follow a native window. A window marked keptMessagesOutsideWindow
+ * ends where Pi's preparation starts. An older window also holds the messages Pi kept after it,
+ * which Pi prepares again: drop those. Undefined when Pi would
+ * keep a message the older window already holds, since replay would then send it twice.
+ */
+function selectPreparedMessagesAfterWindow(
+	event: SessionBeforeCompactEvent,
+	branchEntries: readonly SessionEntry[],
+	windowIndex: number,
+	entry: NativeCompactionEntry,
+): AgentMessage[] | undefined {
+	const prepared = buildPreparedCompactionMessages(event, branchEntries, false);
+	if (entry.details.keptMessagesOutsideWindow) return prepared;
+	const firstKeptIndex = branchEntries.findIndex((candidate) => candidate.id === event.preparation.firstKeptEntryId);
+	if (firstKeptIndex <= windowIndex) return undefined;
+	// Pi prepares the older window's kept messages first, in order. A masked clone keeps its
+	// role, timestamp and tool call id, so match that leading run on those, not on content.
+	const key = (message: AgentMessage) => {
+		const fields = message as { timestamp?: unknown; toolCallId?: unknown };
+		return `${message.role}:${String(fields.timestamp)}:${String(fields.toolCallId)}`;
+	};
+	const windowKeptStart = branchEntries.findIndex((candidate) => candidate.id === entry.firstKeptEntryId);
+	const inWindow = collectLiveTailMessages(branchEntries.slice(Math.max(windowKeptStart, 0), windowIndex)).map(key);
+	let held = 0;
+	while (held < prepared.length && held < inWindow.length && key(prepared[held]!) === inWindow[held]) held++;
+	return prepared.slice(held);
+}
+
+type ResponsesCompactRequestPlan =
+	| {
+		ok: true;
+		request: NativeCompactionRequestBody;
+		requestSource: "session-context" | "non-native-session-context" | "latest-native-replay";
+		keptMessagesOutsideWindow: boolean;
+	}
+	| { ok: false; reason: string; latestCompactionIndex?: number; latestCompaction?: { details?: unknown } };
+
+/**
+ * The /responses/compact (v1) and compaction_trigger (v2) request input. Like the Anthropic
+ * path, it carries the prepared range only; Pi's kept messages stay outside the window and
+ * reach the provider through Pi's own request. Only the retired-affinity rebuild still reads
+ * the stored transcript, because Pi prepares nothing for the range the retired window held.
+ */
+function planResponsesCompactRequest(
+	event: SessionBeforeCompactEvent,
+	config: ExtensionConfig,
+	runtime: NativeCompactionRuntime,
+	branchEntries: readonly SessionEntry[],
+	latestNativeCompaction: ReturnType<typeof resolveReplayableNativeCompaction>,
+	instructions: string,
+): ResponsesCompactRequestPlan {
+	if (latestNativeCompaction.ok) {
+		const prepared = selectPreparedMessagesAfterWindow(
+			event,
+			branchEntries,
+			latestNativeCompaction.index,
+			latestNativeCompaction.entry,
+		);
+		if (!prepared) return { ok: false, reason: "kept-range-inside-legacy-window" };
+		return {
+			ok: true,
+			requestSource: "latest-native-replay",
+			keptMessagesOutsideWindow: true,
+			request: {
+				model: runtime.currentModel.id,
+				input: [
+					...(cloneOpaqueWindow(latestNativeCompaction.entry.details.compactedWindow) as ResponsesInputItem[]),
+					...serializeMessagesToResponsesInput(runtime.currentModel, prepared),
+				],
+				instructions,
+			},
+		};
+	}
+	if (
+		latestNativeCompaction.reason === "no-compaction" ||
+		// The gateway cannot use the retired signed item; recompact from the branch transcript it summarized.
+		latestNativeCompaction.reason === "affinity-retired" ||
+		(latestNativeCompaction.reason === "latest-compaction-not-native" &&
+			config.allowCompactionContinuityBreak)
+	) {
+		const retired = latestNativeCompaction.reason === "affinity-retired";
+		return {
+			ok: true,
+			requestSource:
+				latestNativeCompaction.reason === "no-compaction" ? "session-context" : "non-native-session-context",
+			keptMessagesOutsideWindow: !retired,
+			request: serializeMessagesToCompactRequest({
+				model: runtime.currentModel,
+				messages: retired
+					? buildAffinityRetiredSessionMessages(branchEntries, runtime.currentModel)
+					: buildPreparedCompactionMessages(event, branchEntries, true),
+				instructions,
+			}),
+		};
+	}
+	return {
+		ok: false,
+		reason: latestNativeCompaction.reason,
+		latestCompactionIndex: latestNativeCompaction.latestCompactionIndex,
+		latestCompaction: latestNativeCompaction.latestCompaction,
+	};
+}
+
 function buildCompactionInstructions(systemPrompt: string, customInstructions?: string): string {
 	const guidance = customInstructions?.trim();
 	if (!guidance) {
@@ -242,55 +375,27 @@ async function runResponsesV1Compact(
 		return { outcome: "blocked" };
 	}
 
-	let requestSource: "session-context" | "non-native-session-context" | "latest-native-replay";
-	let request: NativeCompactionRequestBody;
-	if (latestNativeCompaction.ok) {
-		const liveTailEntries = branchEntries.slice(latestNativeCompaction.index + 1);
-		requestSource = "latest-native-replay";
-		const input: ResponsesInputItem[] = [
-			...(cloneOpaqueWindow(latestNativeCompaction.entry.details.compactedWindow) as ResponsesInputItem[]),
-			...serializeLiveTailToResponsesInput({ model: runtime.currentModel, entries: liveTailEntries }),
-		];
-		request = {
-			model: runtime.currentModel.id,
-			input,
-			instructions,
-		};
-	} else if (
-		latestNativeCompaction.reason === "no-compaction" ||
-		// The gateway cannot use the retired signed item; recompact from the branch transcript it summarized.
-		latestNativeCompaction.reason === "affinity-retired" ||
-		(latestNativeCompaction.reason === "latest-compaction-not-native" &&
-			config.allowCompactionContinuityBreak)
-	) {
-		requestSource =
-			latestNativeCompaction.reason === "no-compaction" ? "session-context" : "non-native-session-context";
-		request = serializeMessagesToCompactRequest({
-			model: runtime.currentModel,
-			messages:
-				latestNativeCompaction.reason === "affinity-retired"
-					? buildAffinityRetiredSessionMessages(branchEntries, runtime.currentModel)
-					: buildSessionMessages(ctx),
-			instructions,
-		});
-	} else {
+	const plan = planResponsesCompactRequest(event, config, runtime, branchEntries, latestNativeCompaction, instructions);
+	if (!plan.ok) {
 		writeDebugArtifact(
 			"compaction-event",
 			{
 				event: "session_before_compact.v1-compact-skip",
-				reason: latestNativeCompaction.reason,
+				reason: plan.reason,
 				provider: runtime.provider,
 				api: runtime.api,
 				model: runtime.model,
 				baseUrl: runtime.baseUrl,
-				latestCompactionIndex: latestNativeCompaction.latestCompactionIndex,
-				latestCompactionIdentity: getCompactionIdentityDebugInfo(latestNativeCompaction.latestCompaction),
+				latestCompactionIndex: plan.latestCompactionIndex,
+				latestCompactionIdentity: getCompactionIdentityDebugInfo(plan.latestCompaction),
 			},
 			config,
 			ctx,
 		);
 		return { outcome: "failed" };
 	}
+	const { requestSource, keptMessagesOutsideWindow } = plan;
+	let request = plan.request;
 
 	// Mirror the latest codex_rs CompactionInput fields captured from the most
 	// recent live provider request for this model (tools, reasoning, etc.).
@@ -333,6 +438,7 @@ async function runResponsesV1Compact(
 			compactResponseId: compactResult.compactResponseId,
 			createdAt: compactResult.createdAt,
 			requestMeta: buildCompactionRequestMeta(event),
+			keptMessagesOutsideWindow,
 		});
 	} catch (error) {
 		writeDebugArtifact(
@@ -405,55 +511,27 @@ async function runResponsesV2Compact(
 		return { outcome: "blocked" };
 	}
 
-	let requestSource: "session-context" | "non-native-session-context" | "latest-native-replay";
-	let request: NativeCompactionRequestBody;
-	if (latestNativeCompaction.ok) {
-		const liveTailEntries = branchEntries.slice(latestNativeCompaction.index + 1);
-		requestSource = "latest-native-replay";
-		const input: ResponsesInputItem[] = [
-			...(cloneOpaqueWindow(latestNativeCompaction.entry.details.compactedWindow) as ResponsesInputItem[]),
-			...serializeLiveTailToResponsesInput({ model: runtime.currentModel, entries: liveTailEntries }),
-		];
-		request = {
-			model: runtime.currentModel.id,
-			input,
-			instructions,
-		};
-	} else if (
-		latestNativeCompaction.reason === "no-compaction" ||
-		// The gateway cannot use the retired signed item; recompact from the branch transcript it summarized.
-		latestNativeCompaction.reason === "affinity-retired" ||
-		(latestNativeCompaction.reason === "latest-compaction-not-native" &&
-			config.allowCompactionContinuityBreak)
-	) {
-		requestSource =
-			latestNativeCompaction.reason === "no-compaction" ? "session-context" : "non-native-session-context";
-		request = serializeMessagesToCompactRequest({
-			model: runtime.currentModel,
-			messages:
-				latestNativeCompaction.reason === "affinity-retired"
-					? buildAffinityRetiredSessionMessages(branchEntries, runtime.currentModel)
-					: buildSessionMessages(ctx),
-			instructions,
-		});
-	} else {
+	const plan = planResponsesCompactRequest(event, config, runtime, branchEntries, latestNativeCompaction, instructions);
+	if (!plan.ok) {
 		writeDebugArtifact(
 			"compaction-event",
 			{
 				event: "session_before_compact.v2-compact-skip",
-				reason: latestNativeCompaction.reason,
+				reason: plan.reason,
 				provider: runtime.provider,
 				api: runtime.api,
 				model: runtime.model,
 				baseUrl: runtime.baseUrl,
-				latestCompactionIndex: latestNativeCompaction.latestCompactionIndex,
-				latestCompactionIdentity: getCompactionIdentityDebugInfo(latestNativeCompaction.latestCompaction),
+				latestCompactionIndex: plan.latestCompactionIndex,
+				latestCompactionIdentity: getCompactionIdentityDebugInfo(plan.latestCompaction),
 			},
 			config,
 			ctx,
 		);
 		return { outcome: "failed" };
 	}
+	const { requestSource, keptMessagesOutsideWindow } = plan;
+	let request = plan.request;
 
 	const extras = getCompactionRequestExtras(runtime.model, getSessionId(ctx));
 	if (extras) {
@@ -499,6 +577,7 @@ async function runResponsesV2Compact(
 				compactResponseId: v2Result.responseId,
 				createdAt: v2Result.createdAt,
 				requestMeta: buildCompactionRequestMeta(event),
+				keptMessagesOutsideWindow,
 			},
 			NATIVE_COMPACTION_STRATEGY_V2,
 		);
@@ -592,20 +671,8 @@ async function runAnthropicCompact(
 	}
 
 	const branchEntries = ctx.sessionManager.getBranch();
-	const previous = findLatestCompactionEntry(branchEntries);
 	const priorReplay = omitPriorReplay ? undefined : resolveAnthropicReplay(branchEntries, identity);
-	const messages: AgentMessage[] = [
-		...(previous
-			? [{
-				role: "compactionSummary",
-				summary: previous.summary,
-				tokensBefore: previous.tokensBefore,
-				timestamp: new Date(previous.timestamp).getTime(),
-			} as AgentMessage]
-			: []),
-		...event.preparation.messagesToSummarize,
-		...event.preparation.turnPrefixMessages,
-	];
+	const messages = buildPreparedCompactionMessages(event, branchEntries, true);
 	const headers = Object.fromEntries(
 		Object.entries(auth.headers ?? {}).filter((header): header is [string, string] => header[1] !== null),
 	);

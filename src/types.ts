@@ -137,6 +137,12 @@ export type NativeCompactionDetails = NativeCompactionIdentity & {
 	compactResponseId?: string;
 	createdAt: string;
 	requestMeta?: NativeCompactionRequestMeta;
+	/**
+	 * True when the window covers only the range Pi summarized (the compaction preparation),
+	 * so replay keeps Pi's kept messages after it. Absent on older windows, which also cover
+	 * the kept messages.
+	 */
+	keptMessagesOutsideWindow?: true;
 };
 
 export type NativeCompactionEntry = CompactionEntry<NativeCompactionDetails> & { details: NativeCompactionDetails };
@@ -146,6 +152,7 @@ export type CreateNativeCompactionDetailsInput = NativeCompactionIdentity & {
 	compactResponseId?: string;
 	createdAt?: string;
 	requestMeta?: NativeCompactionRequestMeta;
+	keptMessagesOutsideWindow?: boolean;
 };
 
 export type CreateNativeCompactionResultInput = {
@@ -267,7 +274,8 @@ export function isNativeCompactionDetails(value: unknown): value is NativeCompac
 		value.compactedWindow.every(isCompactedWindowItem) &&
 		isNonEmptyString(value.createdAt) &&
 		(value.compactResponseId === undefined || isNonEmptyString(value.compactResponseId)) &&
-		(value.requestMeta === undefined || isNativeCompactionRequestMeta(value.requestMeta))
+		(value.requestMeta === undefined || isNativeCompactionRequestMeta(value.requestMeta)) &&
+		(value.keptMessagesOutsideWindow === undefined || value.keptMessagesOutsideWindow === true)
 	);
 }
 
@@ -296,6 +304,7 @@ export function createNativeCompactionDetails(
 					: {}),
 			}
 			: undefined,
+		...(input.keptMessagesOutsideWindow ? { keptMessagesOutsideWindow: true as const } : {}),
 	};
 }
 

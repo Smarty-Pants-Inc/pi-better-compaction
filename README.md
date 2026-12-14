@@ -102,7 +102,8 @@ When pi triggers compaction (`session_before_compact`):
 1. **Responses API detected** → run native compaction (V2 or V1 per config):
    - **V2**: streams a request with `compaction_trigger` to `/responses`; the API returns an encrypted compaction blob. Retained user/developer messages + blob form the compacted context.
    - **V1**: POSTs to `/responses/compact`; receives an opaque compacted window.
-   - On success, the compacted window is stored and replayed on subsequent requests via `before_provider_request`.
+   - Both send the messages Pi prepared for compaction (Pi's previous summary or the latest compacted window, then the messages Pi would discard), as the Anthropic path does. Any change an earlier `session_before_compact` handler made to the preparation applies. Pi's kept messages are not sent here; they reach the provider through Pi's own request.
+   - On success, the compacted window is stored and replayed on subsequent requests via `before_provider_request`, followed by Pi's kept messages as Pi sent them. Windows stored by earlier versions already hold the kept messages and replay as before.
    - Replay requires the original provider, API and model. If the latest compaction has only the placeholder summary (always V2, or V1 without extracted text), selecting an incompatible model shows a UI warning: only retained messages remain available, and `/tree` can branch from before the first incompatible compaction (branching just before the latest one may leave earlier opaque checkpoints). Warnings are deduplicated per checkpoint and model within the current session; readable summaries do not trigger them. Configured base URLs are not compared for this warning because OAuth can resolve a different endpoint.
 
 2. **Anthropic Messages API** (`anthropic-messages`) → send Pi's own serialized request for the messages Pi would discard, with `compaction: {type: "summarize"}` and the `compact-2026-09-04` beta:

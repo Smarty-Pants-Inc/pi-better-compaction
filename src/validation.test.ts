@@ -460,7 +460,7 @@ test("manual /compact preserves tool/result ordering + assistant phases and pers
 	expect((result.compaction.details as { compactedWindow: unknown[] }).compactedWindow).toEqual(compactedWindow);
 });
 
-test("first native compaction sends the full current session context, including Pi's kept recent window", async () => {
+test("first native compaction sends Pi's prepared range and leaves Pi's kept messages outside the window", async () => {
 	const { sessionBeforeCompact, compactCalls } = await loadHookHarness({
 		config: { compactionVersion: "v1" },
 	});
@@ -479,23 +479,69 @@ test("first native compaction sends the full current session context, including 
 		},
 	};
 
-	await sessionBeforeCompact(
+	const result = await sessionBeforeCompact(
 		event,
 		createContext({
 			model,
-			systemPrompt: "Current instructions include the kept window too",
+			systemPrompt: "Current instructions for the prepared range",
 			sessionContextMessages: [toReplayMessage(summarizedUser), toReplayMessage(keptUser)],
 		}),
-	);
+	) as { compaction: { details: Record<string, unknown> } };
 
 	const compactRequest = compactCalls[0]?.request as { model: string; instructions: string; input: unknown[] };
 	expect(compactRequest.model).toBe(model.id);
-	expect(compactRequest.instructions).toBe("Current instructions include the kept window too");
-	expect(await createInputParitySignature(compactRequest.input)).toEqual(["input:user[1]", "input:user[1]"]);
-	expect(JSON.stringify(compactRequest.input)).toContain("Recent kept window context that must also be compacted.");
+	expect(compactRequest.instructions).toBe("Current instructions for the prepared range");
+	expect(await createInputParitySignature(compactRequest.input)).toEqual(["input:user[1]"]);
+	expect(JSON.stringify(compactRequest.input)).toContain("Older context slated for summarization.");
+	// Pi keeps this message and sends it through its own request, after the window.
+	expect(JSON.stringify(compactRequest.input)).not.toContain("Recent kept window context");
+	expect(result.compaction.details.keptMessagesOutsideWindow).toBe(true);
 });
 
-test("repeated native compaction reuses the latest stored compacted window instead of Pi's shim summary", async () => {
+for (const compactionVersion of ["v1", "v2"] as const) {
+	test(`${compactionVersion} native compaction sends what an earlier session_before_compact handler left in the preparation`, async () => {
+		const { sessionBeforeCompact, compactCalls, v2CompactCalls } = await loadHookHarness({
+			config: { compactionVersion },
+			v2CompactResult: { ok: true, compactionItem: { type: "compaction", encrypted_content: "opaque" } },
+		});
+		const model = { ...defaultModel };
+		const pasted = createUserEntry("pasted_user", "Sign in with https://example.test/cb?code=RAW-MARKER-123");
+		const answer = createAssistantEntry("pasted_answer", [createTextBlock("Noted.", "final_answer", "msg_noted")], model);
+		const keptUser = createUserEntry("kept_after_paste", "Recent question.");
+		const masked = structuredClone(toReplayMessage(pasted)) as { content: Array<{ text: string }> };
+		masked.content[0]!.text = "Sign in with [withheld]";
+		const event = {
+			signal: new AbortController().signal,
+			customInstructions: undefined,
+			// A guard handler that ran first replaced the element with a masked clone.
+			preparation: {
+				tokensBefore: 384,
+				firstKeptEntryId: keptUser.id,
+				previousSummary: undefined,
+				messagesToSummarize: [masked, toReplayMessage(answer)],
+				turnPrefixMessages: [],
+			},
+		};
+		const branchEntries = [pasted, answer, keptUser];
+		await sessionBeforeCompact(
+			event,
+			createContext({
+				branchEntries,
+				model,
+				systemPrompt: "instructions",
+				// The session itself still holds the original text.
+				sessionContextMessages: branchEntries.map(toReplayMessage),
+			}),
+		);
+
+		const request = (compactionVersion === "v1" ? compactCalls : v2CompactCalls)[0]?.request as { input: unknown[] };
+		expect(JSON.stringify(request.input)).toContain("Sign in with [withheld]");
+		expect(JSON.stringify(request.input)).not.toContain("RAW-MARKER-123");
+		expect(JSON.stringify(request.input)).not.toContain("Recent question.");
+	});
+}
+
+test("repeated native compaction after an older window sends that window plus only the prepared messages it does not hold", async () => {
 	const { sessionBeforeCompact, compactCalls } = await loadHookHarness({
 		config: { compactionVersion: "v1" },
 	});
@@ -528,11 +574,12 @@ test("repeated native compaction reuses the latest stored compacted window inste
 	const event = {
 		signal: new AbortController().signal,
 		customInstructions: undefined,
+		// Pi prepares again from the older window's kept message, which that window already holds.
 		preparation: {
 			tokensBefore: 640,
-			firstKeptEntryId: tailUser.id,
+			firstKeptEntryId: tailAssistant.id,
 			previousSummary: NATIVE_COMPACTION_FALLBACK_SUMMARY,
-			messagesToSummarize: [],
+			messagesToSummarize: [toReplayMessage(oldKeptUser), toReplayMessage(tailUser)],
 			turnPrefixMessages: [],
 		},
 	};
@@ -553,12 +600,46 @@ test("repeated native compaction reuses the latest stored compacted window inste
 	);
 
 	const compactRequest = compactCalls[0]?.request as { model: string; instructions: string; input: unknown[] };
-	const expectedTail = await serializeResponsesInput(model, [toReplayMessage(tailUser), toReplayMessage(tailAssistant)]);
+	const expectedTail = await serializeResponsesInput(model, [toReplayMessage(tailUser)]);
 	expect(compactRequest.instructions).toBe("Current instructions v-repeat");
 	expect(compactRequest.input).toEqual([...compactedWindow, ...expectedTail]);
+	expect(JSON.stringify(compactRequest.input)).not.toContain("Follow-up answer after the earlier native compaction.");
 	expect(JSON.stringify(compactRequest.input)).toContain("Opaque compacted window");
 	expect(JSON.stringify(compactRequest.input)).not.toContain("The conversation history before this point was compacted");
 	expect(JSON.stringify(compactRequest.input)).not.toContain("Original context before native compaction.");
+});
+
+test("repeated native compaction falls back when Pi would keep a message an older window already holds", async () => {
+	const { sessionBeforeCompact, compactCalls, fallbackCalls } = await loadHookHarness({
+		config: { compactionVersion: "v1" },
+	});
+	const model = { ...defaultModel };
+	const oldKeptUser = createUserEntry("overlap_kept_user", "Kept by the older window.");
+	const priorCompaction = createCompactionEntry({
+		id: "compaction_overlap",
+		firstKeptEntryId: oldKeptUser.id,
+		model,
+		compactedWindow: [{ type: "compaction_summary", encrypted_content: "older" }],
+	});
+	const tailUser = createUserEntry("overlap_tail_user", "Newer message.");
+	const result = await sessionBeforeCompact(
+		{
+			signal: new AbortController().signal,
+			customInstructions: undefined,
+			preparation: {
+				tokensBefore: 640,
+				firstKeptEntryId: oldKeptUser.id,
+				previousSummary: NATIVE_COMPACTION_FALLBACK_SUMMARY,
+				messagesToSummarize: [],
+				turnPrefixMessages: [],
+			},
+		},
+		createContext({ branchEntries: [oldKeptUser, priorCompaction, tailUser], model, systemPrompt: "instructions" }),
+	);
+
+	expect(result).toBeUndefined();
+	expect(compactCalls).toHaveLength(0);
+	expect(fallbackCalls).toHaveLength(1);
 });
 
 test("session_before_compact falls through to the configured-model fallback when the latest compaction is not native", async () => {
@@ -606,7 +687,7 @@ test("session_before_compact falls through to the configured-model fallback when
 	expect(fallbackCalls).toHaveLength(1);
 });
 
-test("continuity-break opt-in restarts native compaction from Pi's current session context", async () => {
+test("continuity-break opt-in restarts native compaction from Pi's summary and prepared range", async () => {
 	const { sessionBeforeCompact, compactCalls, fallbackCalls } = await loadHookHarness({
 		config: { compactionVersion: "v1", allowCompactionContinuityBreak: true },
 	});
@@ -633,7 +714,7 @@ test("continuity-break opt-in restarts native compaction from Pi's current sessi
 			tokensBefore: 768,
 			firstKeptEntryId: currentUser.id,
 			previousSummary: nonNativeCompaction.summary,
-			messagesToSummarize: [],
+			messagesToSummarize: [toReplayMessage(olderUser)],
 			turnPrefixMessages: [],
 		},
 	};
@@ -653,7 +734,8 @@ test("continuity-break opt-in restarts native compaction from Pi's current sessi
 	const compactRequest = compactCalls[0]?.request as { model: string; instructions: string; input: unknown[] };
 	expect(compactRequest.model).toBe(model.id);
 	expect(compactRequest.instructions).toBe("Current instructions for continuity recovery");
-	expect(compactRequest.input).toEqual(await serializeResponsesInput(model, sessionContextMessages));
+	// Pi's summary and the prepared range; Pi keeps currentUser outside the window.
+	expect(compactRequest.input).toEqual(await serializeResponsesInput(model, sessionContextMessages.slice(0, 2)));
 	expect(JSON.stringify(compactRequest.input)).toContain("Legacy Pi summary used as the recovery baseline");
 	expect(result.compaction.firstKeptEntryId).toBe(currentUser.id);
 });
@@ -1275,12 +1357,13 @@ test("Copilot persists resolved OAuth identity and replays compatible signed his
 	const user = createUserEntry("copilot-user", "Record the code from the assistant.");
 	// Same-model signed history is supported by the upstream local serializer.
 	const assistant = createAssistantEntry("copilot-fact", [createTextBlock("code=assistant-only-fact", "final_answer", "msg_copilot_fact")], model);
-	const branchEntries = [user, assistant];
+	const kept = createUserEntry("copilot-kept", "Pi keeps this recent message.");
+	const branchEntries = [user, assistant, kept];
 	const { sessionBeforeCompact, v2CompactCalls } = await loadHookHarness({
 		v2CompactResult: { ok: true, compactionItem: { type: "compaction", encrypted_content: "test-opaque-state" } },
 	});
 	const result = await sessionBeforeCompact({
-		preparation: { messagesToSummarize: [user.message], turnPrefixMessages: [], firstKeptEntryId: user.id, tokensBefore: 400 },
+		preparation: { messagesToSummarize: [user.message, assistant.message], turnPrefixMessages: [], firstKeptEntryId: kept.id, tokensBefore: 400 },
 		signal: new AbortController().signal,
 	}, createContext({ branchEntries, model, authBaseUrl })) as any;
 	expect(result.compaction.details.baseUrl).toBe(authBaseUrl);
@@ -1296,19 +1379,22 @@ test("Copilot persists resolved OAuth identity and replays compatible signed his
 	expect(JSON.stringify(rewritten)).not.toContain("assistant-only-fact");
 	const blobIndex = rewritten.input.findIndex((item: any) => item.type === "compaction");
 	expect(JSON.stringify(rewritten.input.slice(blobIndex + 1))).toContain("Also retain this new tail");
+	// Pi's kept message stays after the window, as Pi sent it.
+	expect(JSON.stringify(rewritten.input.slice(blobIndex + 1))).toContain("Pi keeps this recent message.");
 	const staleContext = createContext({ branchEntries, model, authBaseUrl: "https://api.business.githubcopilot.com" });
 	const originalPayload = JSON.stringify(payload);
 	// Preserve upstream fail-open behavior without replaying a blob at the wrong endpoint.
 	expect(await reloaded.beforeProviderRequest({ payload }, staleContext)).toBeUndefined();
 	expect(JSON.stringify(payload)).toBe(originalPayload);
-	// A subsequent compaction uses the stored blob and only the post-checkpoint tail.
+	// A subsequent compaction uses the stored blob and only the range Pi prepared after it.
 	await reloaded.sessionBeforeCompact({
-		preparation: { messagesToSummarize: [], turnPrefixMessages: [], firstKeptEntryId: user.id, tokensBefore: 400 },
+		preparation: { messagesToSummarize: [kept.message], turnPrefixMessages: [], firstKeptEntryId: tail.id, tokensBefore: 400 },
 		signal: new AbortController().signal,
 	}, createContext({ branchEntries, model, authBaseUrl }));
 	const nextRequest = reloaded.v2CompactCalls[0].request as any;
 	expect(nextRequest.input[0]).toEqual({ role: "user", content: [{ type: "input_text", text: "Record the code from the assistant." }] });
 	expect(JSON.stringify(nextRequest.input)).not.toContain("assistant-only-fact");
 	expect(nextRequest.input).toContainEqual({ type: "compaction", encrypted_content: "test-opaque-state" });
-	expect(JSON.stringify(nextRequest.input.at(-1))).toContain("Also retain this new tail");
+	expect(JSON.stringify(nextRequest.input.at(-1))).toContain("Pi keeps this recent message.");
+	expect(JSON.stringify(nextRequest.input)).not.toContain("Also retain this new tail");
 });

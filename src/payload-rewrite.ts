@@ -530,6 +530,16 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 		actualPostCompactionTail,
 	);
 
+	// A window built from Pi's prepared range leaves Pi's kept messages to Pi's own request:
+	// keep them, as Pi sent them, after the window. Older windows already hold them.
+	const replayInput = [
+		...freshPreamble.leadingInput,
+		...compactedWindow,
+		...(args.compactionEntry.details.keptMessagesOutsideWindow ? actualPreCompactionKeptWindow : []),
+		...actualPostCompactionTail,
+		...freshPreamble.trailingInput,
+	];
+
 	return {
 		ok: true,
 		segments: {
@@ -543,22 +553,12 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 			compactedWindow,
 			postCompactionTail,
 			originalPiReplayInput,
-			replayInput: [
-				...freshPreamble.leadingInput,
-				...compactedWindow,
-				...actualPostCompactionTail,
-				...freshPreamble.trailingInput,
-			],
+			replayInput,
 		},
 		rewrittenPayload: {
 			...args.payload,
 			...(freshPreamble.instructions !== undefined ? { instructions: freshPreamble.instructions } : {}),
-			input: [
-				...freshPreamble.leadingInput,
-				...compactedWindow,
-				...actualPostCompactionTail,
-				...freshPreamble.trailingInput,
-			],
+			input: [...replayInput],
 		},
 	};
 }
