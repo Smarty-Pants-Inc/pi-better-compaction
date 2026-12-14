@@ -510,8 +510,13 @@ async function runResponsesV2Compact(
 			}
 			const previous = cloneOpaqueWindow(entry.details.compactedWindow) as ResponsesInputItem[];
 			starts = new Map([...starts].map(([i, message]) => [previous.length + i, message]));
-			// The previous checkpoint keeps the newest user message it continued as its last user item.
-			for (let i = 0; i < previous.length; i++) if ((previous[i] as { role?: unknown }).role === "user") previousUser = i;
+			// The previous checkpoint records where it kept the newest message the person wrote (a converted custom,
+			// bash or summary item kept after it must not take its place); one from before that record falls back
+			// to its last user item.
+			previousUser = entry.details.newestUserIndex;
+			if (previousUser === undefined) {
+				for (let i = 0; i < previous.length; i++) if ((previous[i] as { role?: unknown }).role === "user") previousUser = i;
+			}
 			return { model: runtime.currentModel.id, input: [...previous, ...tail], instructions };
 		}
 		if (
@@ -661,6 +666,7 @@ async function runResponsesV2Compact(
 	}
 
 	if (fitted.spills.length && !inline) details.spills = fitted.spills;
+	if (fitted.newestUserIndex !== undefined) details.newestUserIndex = fitted.newestUserIndex;
 
 	// V2 blob is encrypted; no summary text can be extracted.
 	const compaction = createNativeCompactionResult({

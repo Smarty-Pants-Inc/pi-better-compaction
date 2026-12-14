@@ -160,7 +160,8 @@ export async function retainOutput(ctx: ExtensionContext, item: ResponsesInputIt
 type Plan = {
 	request: NativeCompactionRequestBody;
 	starts: Map<number, Message>;
-	// The newest user item of a prepended previous checkpoint, if any.
+	// The newest message the person wrote in a prepended previous checkpoint (its recorded position, else that
+	// window's last user item), if any.
 	previousUser?: number;
 	model: NonNullable<ExtensionContext["model"]>;
 	ctx: ExtensionContext;
@@ -225,6 +226,8 @@ export async function compactFittingPrefix(plan: Plan) {
 	let end = input.length;
 	let tail: ResponsesInputItem[] = [];
 	let retained: unknown[];
+	let retainedIndices: number[] = [];
+	let newestRetained = -1;
 	let result: V2CompactionResult;
 	const spills: { toolCallId: string; timestamp: number; index: number }[] = [];
 	while (true) {
@@ -257,7 +260,9 @@ export async function compactFittingPrefix(plan: Plan) {
 		// With none written since a previous checkpoint, the turn being continued is still the one that
 		// checkpoint kept, so a later checkpoint in the same turn keeps it by the same rule.
 		if (newestUser < 0 && plan.previousUser !== undefined && plan.previousUser < end) newestUser = plan.previousUser;
-		retained = buildRetainedMessages(prefix, undefined, plan.maxItemTokens, newestUser);
+		retainedIndices = [];
+		retained = buildRetainedMessages(prefix, undefined, plan.maxItemTokens, newestUser, retainedIndices);
+		newestRetained = retainedIndices.indexOf(newestUser);
 		if (split && replayFrame + estimateInput([...retained, ...tail]) >= limit) throw boundary();
 		try {
 			result = await plan.execute({ ...request, input: prefix }, split);
@@ -277,5 +282,10 @@ export async function compactFittingPrefix(plan: Plan) {
 	const window = [...retained, result.compactionItem, ...tail];
 	if (replayFrame + estimateInput(window) >= limit) throw boundary();
 	for (const spill of spills) spill.index += retained.length + 1;
-	return { ok: true as const, result, window, retained: retained.length, end, split, spills };
+	// Where the newest message the person wrote sits in the new window, for the next compaction: in the live
+	// tail if a newer one is there, else among the retained messages.
+	let tailUser = -1;
+	for (const [index, message] of starts) if (index >= end && isPiUserMessage(message) && index > tailUser) tailUser = index;
+	const newestUserIndex = tailUser >= 0 ? retained.length + 1 + tailUser - end : newestRetained >= 0 ? newestRetained : undefined;
+	return { ok: true as const, result, window, retained: retained.length, end, split, spills, newestUserIndex };
 }
