@@ -135,13 +135,19 @@ When pi triggers compaction (`session_before_compact`):
    - A checkpoint is stored under the model its summary request was serialized for.
    - A stored base URL never keeps its userinfo (`user:password@`), query or fragment: they are replaced by a hash of what was removed (`#pbc-cred-<16 hex>`), so URLs that differ only there stay distinct. Debug artifacts redact URL userinfo and credential-like query parameters.
    - After a switch to another provider or model, Pi's summary is sent instead. A block is never sent to a different provider or model.
-   - If the provider rejects a request that carries the block with an HTTP 400 that names the `compaction` block (for example, `invalid signature in compaction block` after an account failover), or with the 400 that refuses `compaction` next to a gateway-added `context_management`, the block is retired for the session. The failed reply is omitted from model context, and Pi resends the turn once with its own summary. Rate limits, 5xx errors and other 400s do not retire the block.
+   - If the provider rejects a request that carries the block with an HTTP 400 that names the `compaction` block (for example, `invalid signature in compaction block` after an account failover), or with the 400 that refuses `compaction` next to a gateway-added `context_management`, the block is retired for the session. The failed reply is omitted from model context, and Pi resends the turn once with its own summary. A `pi-better-compaction.anthropic-replay-decision` entry records the decline (reason `rejected-by-provider`) in every launch, and a warning is shown (on stderr without a UI). A Pi that withholds provider error text records only `Anthropic API error (400)` for such a reply and fires no `after_provider_response` for it; on a request that carried the block, that bare 400 also retires the block, because the plain summary is always a valid request. Rate limits, 5xx errors and other classified 400s (for example `: context length exceeded`) do not retire the block.
    - Some gateways add `context_management` to every thinking request (CLIProxyAPI does with Claude subscriptions), which Anthropic refuses next to `compaction`. On that specific 400 the summary is requested once more without thinking. Thinking blocks already in the history are still sent, and later turns keep the session's thinking level.
    - The compaction threshold stays in Pi's `compaction` settings.
 
 3. **Not a native API, or native compact failed** → if `compactionModel` is configured and differs from the current model, run pi's built-in `compact()` with that model.
 
 4. **No fallback configured** → pi's default compaction runs as if the extension weren't installed.
+
+After a **failed native compaction** (a refused or failed Anthropic or Responses request, an invalid result, a failed or throwing credential lookup for a supported route, or missing tool declarations; an API without native compaction is not a failure), the local summary is never passed off as a native checkpoint:
+- a content-free `pi-better-compaction.compaction-fallback` session entry records `{v, reason, provider, api, model, status, via}`;
+- a warning is shown in Pi's UI, or written to stderr when there is no UI. It states a fixed reason and HTTP status (for example `native compaction refused (HTTP 400); used a local summary by …`) and never includes provider error text;
+- the summary is written by the configured `compactionModel`, or else by the current model through pi's `compact()`, at the endpoint (base URL and headers) the credential resolves to, and its details carry `fallback: true` and `fallbackReason`. Only if that also fails does pi's own default compaction run (`via: "pi-default"`, recorded before it).
+Managed launches that cancel instead of falling back are unchanged.
 
 Selection is by API type, not provider — any OpenAI-compatible proxy speaking a Responses API gets a native compact attempt. If the endpoint doesn't support it, the request fails and falls through to the configured fallback.
 
