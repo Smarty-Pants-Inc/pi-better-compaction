@@ -8,8 +8,10 @@ import { clearRequestContextCache } from "./request-context-cache";
 import {
 	createResponsesInputParitySignature,
 	grammarToolsFromPayload,
+	clearStoppedReplyProjection,
 	projectStoppedReplies,
 	serializeMessagesToResponsesInput,
+	STOPPED_REPLY_PROJECTION_EVENT,
 	STOPPED_REPLY_NOTE,
 	STOPPED_REPLY_TEXT,
 } from "./serializer";
@@ -400,6 +402,7 @@ async function loadHookHarness(options: HookHarnessOptions = {}): Promise<{
 afterEach(() => {
 	timestampCounter = 0;
 	clearRequestContextCache();
+	clearStoppedReplyProjection();
 });
 
 function piResponsesInput(messages: Record<string, unknown>[]) {
@@ -2297,4 +2300,33 @@ test("input sizing counts a stopped reply, so a large input before a Stop still 
 	} finally {
 		create.mockRestore();
 	}
+});
+
+// Review of 2cfaad06, blocker 2: the driver announces its projection, so an immediate or
+// cold /compact after a Stop (no live request has shown a stopped reply yet) keeps the aborted reply, in both
+// compaction versions, and pbc applies the driver's own function (no wording copied between the repositories).
+test.each(["v1", "v2"] as const)("a cold compaction right after a Stop keeps the stopped reply as the driver shows it (%s)", async (version) => {
+	const reply = { type: "message", role: "assistant", status: "completed", id: "cmp_cold", content: [] };
+	const hooks = await loadHookHarness({
+		config: { compactionVersion: version },
+		v2CompactResult: { ok: true, compactionItem: { type: "compaction", id: "cmp_cold", encrypted_content: "opaque" } },
+		compactResult: { ok: true, status: 200, compactedWindow: [reply], compactResponseId: "resp_cold", createdAt: nextTimestamp(),
+			response: { id: "resp_cold", created_at: nextTimestamp(), output: [reply] } },
+	});
+	// What Paperclip's driver extension emits at load and session start; "Halted." proves pbc uses this exact function.
+	hooks.offers.get(STOPPED_REPLY_PROJECTION_EVENT)!({ project: (messages: Array<Record<string, any>>) =>
+		stoppedReplyProjection(messages).map((m: any) => m.content?.[0]?.text?.endsWith("Stopped.")
+			? { ...m, content: [{ type: "text", text: m.content[0].text.replace(/Stopped\.$/, "Halted.") }] } : m) });
+	const model = { ...defaultModel, contextWindow: 30000, maxTokens: 1000 };
+	const branch = [
+		createUserEntry("u", "Write a long report."),
+		createAssistantEntry("stopped", [createTextBlock("Partial report")], model, "aborted"),
+	];
+	const event = { reason: "manual", signal: new AbortController().signal, preparation: {
+		firstKeptEntryId: "stopped", tokensBefore: 500, messagesToSummarize: [], turnPrefixMessages: [],
+	} };
+	expect(await hooks.sessionBeforeCompact(event, createContext({ model, branchEntries: branch }))).toHaveProperty("compaction");
+	const calls = version === "v2" ? hooks.v2CompactCalls : hooks.compactCalls;
+	const sent = JSON.stringify(calls[0]!.request);
+	expect(sent).toContain("Partial report\\n\\nHalted.");
 });

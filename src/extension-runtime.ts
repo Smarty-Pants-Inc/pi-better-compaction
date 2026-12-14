@@ -59,7 +59,7 @@ import {
 	resolveNativeCompactionEnvironment,
 	type NativeCompactionRuntime,
 } from "./runtime";
-import { serializeMessagesToCompactRequest, serializeMessagesToResponsesInput, type NativeCompactionRequestBody, type ResponsesInputItem } from "./serializer";
+import { acceptStoppedReplyProjection, serializeMessagesToCompactRequest, serializeMessagesToResponsesInput, STOPPED_REPLY_PROJECTION_EVENT, type NativeCompactionRequestBody, type ResponsesInputItem } from "./serializer";
 import {
 	ANTHROPIC_COMPACTION_STRATEGY,
 	createNativeCompactionDetails,
@@ -1525,6 +1525,8 @@ export function registerExtensionRuntime(
 		} catch { /* Optional synchronous host query: never disrupt event dispatch. */ }
 	}
 	pi.events?.on?.("pi:private-native-compaction:v1", offer);
+	// The Paperclip Pi driver announces how it shows aborted replies.
+	pi.events?.on?.(STOPPED_REPLY_PROJECTION_EVENT, acceptStoppedReplyProjection);
 	pi.events?.on?.("pi:native-overflow-eligible:v1", offer);
 	pi.on("session_before_compact", async (event, ctx) => {
 		const claimed = claims.get(event.signal);

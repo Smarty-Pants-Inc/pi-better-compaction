@@ -184,8 +184,43 @@ export function hasStoppedReplies(messages: readonly AgentMessage[]): boolean {
 	return messages.some((message) => isAbortedReply(message) || isStoppedReplyNote(message));
 }
 
-/** The driver's projection, on copies: the session's own messages stay unchanged. */
+/**
+ * The Paperclip Pi driver announces its own stopped-reply projection on Pi's extension event bus
+ * When it has, pbc applies that exact function, so the two cannot drift, and a session
+ * is known to show stopped replies before any request (an immediate or cold /compact after a Stop).
+ */
+export const STOPPED_REPLY_PROJECTION_EVENT = "paperclip:stopped-reply-projection:v1";
+type StoppedReplyProjection = (messages: AgentMessage[]) => AgentMessage[];
+let driverProjection: StoppedReplyProjection | undefined;
+
+/** Accept the driver's announcement; anything but `{ project: function }` is ignored. */
+export function acceptStoppedReplyProjection(offer: unknown): void {
+	if (isPlainRecord(offer) && typeof offer.project === "function") driverProjection = offer.project as StoppedReplyProjection;
+}
+
+/** Whether the driver has announced its stopped-reply projection in this process. */
+export function driverShowsStoppedReplies(): boolean {
+	return driverProjection !== undefined;
+}
+
+/** Tests only: forget an announcement. */
+export function clearStoppedReplyProjection(): void {
+	driverProjection = undefined;
+}
+
+/**
+ * The stopped-reply projection, on copies: the session's own messages stay unchanged. Uses the driver's
+ * announced function when there is one (it edits the aborted messages it is given, so it gets copies), and
+ * this module's equivalent otherwise.
+ */
 export function projectStoppedReplies(messages: readonly AgentMessage[]): AgentMessage[] {
+	if (driverProjection) {
+		try {
+			const copies = messages.map((message) => (isAbortedReply(message) ? { ...message } : message));
+			const projected = driverProjection(copies);
+			if (Array.isArray(projected)) return projected;
+		} catch { /* A faulty driver function falls back to the equivalent below. */ }
+	}
 	return messages.filter((message) => !isStoppedReplyNote(message)).map((message) => {
 		if (!isAbortedReply(message)) return message;
 		const shown = (message.content ?? []).flatMap((block) => (block.type === "text" ? [block.text] : [])).join("").trim();

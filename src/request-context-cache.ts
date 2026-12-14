@@ -1,5 +1,5 @@
 import type { ResponsesCompatibleRequestPayload } from "./runtime";
-import { grammarToolsFromPayload, payloadShowsStoppedReplies, type GrammarTools } from "./serializer";
+import { driverShowsStoppedReplies, grammarToolsFromPayload, payloadShowsStoppedReplies, type GrammarTools } from "./serializer";
 
 /**
  * Fields the latest codex_rs CompactionInput accepts beyond model/input/instructions.
@@ -19,9 +19,9 @@ type CachedRequestContext = {
 	model: string;
 	sessionId?: string;
 	extras: CompactionRequestExtras;
-	/** Not sent: how Pi represents grammar-tool calls in this session's requests (smarty-dev#25624). */
+	/** Not sent: how Pi represents grammar-tool calls in this session's requests. */
 	grammarTools: GrammarTools;
-	/** Not sent: this session's requests show aborted replies as stopped replies (smarty-dev#25654). */
+	/** Not sent: this session's requests show aborted replies as stopped replies. */
 	stoppedReplies: boolean;
 };
 
@@ -85,9 +85,11 @@ export function getGrammarTools(model: string, sessionId?: string): GrammarTools
 
 /** The projection learned from the latest live request for the same model (and session); stock when none. */
 export function getHistoryProjection(model: string, sessionId?: string): HistoryProjection {
-	if (!cached || cached.model !== model) return { stoppedReplies: false };
-	if (cached.sessionId !== undefined && sessionId !== undefined && cached.sessionId !== sessionId) return { stoppedReplies: false };
-	return { grammarTools: cached.grammarTools, stoppedReplies: cached.stoppedReplies };
+	// The driver's announcement holds before any request; a request showing a stopped reply is the fallback.
+	const announced = driverShowsStoppedReplies();
+	if (!cached || cached.model !== model) return { stoppedReplies: announced };
+	if (cached.sessionId !== undefined && sessionId !== undefined && cached.sessionId !== sessionId) return { stoppedReplies: announced };
+	return { grammarTools: cached.grammarTools, stoppedReplies: announced || cached.stoppedReplies };
 }
 
 /** Return cached extras when they were captured for the same model (and session, when known). */
