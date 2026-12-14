@@ -10,7 +10,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
  * (no listener, or one that does not answer), it declines to compact and Pi runs its own
  * compaction.
  */
-export const MASK_MESSAGES_EVENT = "smarty:credential-guard:mask:v1";
+export const MASK_MESSAGES_EVENT = "credential-guard:mask:1";
 
 export type MaskMessagesEvent = {
 	v: 1;

@@ -122,7 +122,7 @@ Selection is by API type, not provider — any OpenAI-compatible proxy speaking 
 
 ## Masking hook
 
-Before this package sends conversation messages to a model provider for compaction (the OpenAI Responses V1 and V2 requests, the Anthropic request, and the configured `compactionModel`), it offers them to a masking hook that other extensions can serve. It emits `smarty:credential-guard:mask:v1` on `pi.events` with:
+Before this package sends conversation messages to a model provider for compaction (the OpenAI Responses V1 and V2 requests, the Anthropic request, and the configured `compactionModel`), it offers them to a masking hook that other extensions can serve. It emits `credential-guard:mask:1` on `pi.events` with:
 
 ```ts
 { v: 1, sessionId: string | undefined, messages: AgentMessage[], result: null }

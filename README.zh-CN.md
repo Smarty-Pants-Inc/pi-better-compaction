@@ -121,7 +121,7 @@ pi 触发压缩时（`session_before_compact`）：
 
 ## 掩码钩子
 
-在向模型提供商发送对话消息进行压缩之前（OpenAI Responses 的 V1 与 V2 请求、Anthropic 请求，以及配置的 `compactionModel`），本扩展会先把消息交给其他扩展可以提供的掩码钩子：在 `pi.events` 上发出 `smarty:credential-guard:mask:v1` 事件，数据为：
+在向模型提供商发送对话消息进行压缩之前（OpenAI Responses 的 V1 与 V2 请求、Anthropic 请求，以及配置的 `compactionModel`），本扩展会先把消息交给其他扩展可以提供的掩码钩子：在 `pi.events` 上发出 `credential-guard:mask:1` 事件，数据为：
 
 ```ts
 { v: 1, sessionId: string | undefined, messages: AgentMessage[], result: null }
