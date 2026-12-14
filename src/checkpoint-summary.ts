@@ -167,7 +167,9 @@ function summaryPreparation(args: Parameters<GenerateCheckpointSummary>[0]): Com
 	if (inline) {
 		return {
 			firstKeptEntryId: prepared.firstKeptEntryId,
-			messagesToSummarize: inline.messages.filter((message) => message.role !== "compactionSummary"),
+			// By role, wherever Pi projected them: the summary is `previousSummary`, and a system snapshot is prompt state,
+			// not conversation (Pi's compaction leaves it out too).
+			messagesToSummarize: inline.messages.filter((message) => message.role !== "compactionSummary" && message.role !== "system"),
 			turnPrefixMessages: [],
 			isSplitTurn: false,
 			tokensBefore: prepared.tokensBefore,

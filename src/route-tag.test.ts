@@ -860,7 +860,8 @@ describe("F2: a summary with tool history needs this process's current declarati
 		await h.request({ ...piRequest("x"), tools: wireTools.filter((tool) => tool.name !== "read") });
 		const outcome = await h.compact(summarize, kept.id);
 		expect(gateway.bodies).toHaveLength(0);
-		expect(outcome?.cancel).toBeUndefined();
+		// The fallback is Pi's own method on masked clones (stubbed here, it writes nothing): never Pi's default.
+		expect(outcome?.cancel).toBe(true);
 		expect(h.fallbackCalls).toHaveLength(1);
 	});
 

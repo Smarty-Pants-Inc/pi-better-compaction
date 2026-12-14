@@ -259,6 +259,11 @@ export function isAffinityRebuildComplete(entries: readonly SessionEntry[], mode
 	return rebuildAffinityBranch(entries, model) !== undefined;
 }
 
+/** The branch a retired checkpoint is recompacted from: every recoverable window expanded, or undefined. */
+export function buildAffinityRetiredBranch(entries: readonly SessionEntry[], model?: Pick<Model<Api>, "input">): SessionEntry[] | undefined {
+	return rebuildAffinityBranch(entries, model);
+}
+
 /** Pi applies nonnative summaries and context edits to the expanded branch once. */
 export function buildAffinityRetiredSessionMessages(entries: readonly SessionEntry[], model?: Pick<Model<Api>, "input">): AgentMessage[] {
 	const rebuilt = rebuildAffinityBranch(entries, model);

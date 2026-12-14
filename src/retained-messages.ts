@@ -85,64 +85,20 @@ export function isRetainedItem(item: unknown): boolean {
 	return false;
 }
 
-/** Marks where the middle of an oversized newest user message was cut. */
-export function retainedCutMarker(cutChars: number): string {
-	return `\n\n[... ${cutChars} characters cut here so this message fits beside the compaction ...]\n\n`;
-}
-
 /**
- * The newest user message cut to fit: each text part keeps its start and end around a marked cut, in proportion
- * to its length. Other parts (images) and the framing stay whole, so the text is fitted to the room they leave:
- * within `maxTokens`, or, when they alone exceed that cap, within the whole `budget`. Undefined when they alone
- * (with the cut markers) exceed the budget: the message cannot be kept.
+ * Fabric's inbound instructions to an agent: Pi `custom_message` entries of these types, delivered as follow-ups or
+ * steers (Fabric's mesh backend reads exactly these two as inbound messages). A task agent's instructions arrive
+ * this way, so the newest of them is protected beside the person's newest message.
  */
-function truncateUserMessage(item: Record<string, unknown>, cap: number, budget: number): Record<string, unknown> | undefined {
-	const copy = structuredClone(item);
-	const parts: Array<{ get: () => string; set: (text: string) => void }> = [];
-	if (typeof copy.content === "string") {
-		parts.push({ get: () => copy.content as string, set: (text) => { copy.content = text; } });
-	} else if (Array.isArray(copy.content)) {
-		for (const part of copy.content) {
-			if (isRecord(part) && typeof part.text === "string") parts.push({ get: () => part.text as string, set: (text) => { part.text = text; } });
-		}
-	}
-	const originals = parts.map((part) => part.get());
-	const cut = (ratio: number) => parts.forEach((part, index) => {
-		const text = originals[index]!;
-		const keep = Math.floor(text.length * ratio);
-		if (keep >= text.length) return part.set(text);
-		const head = Math.ceil(keep / 2), tail = Math.floor(keep / 2);
-		part.set(text.slice(0, head) + retainedCutMarker(text.length - head - tail) + text.slice(text.length - tail));
-	});
-	// The fixed size: every text part cut to its marker alone.
-	cut(0);
-	const fixed = estimateItemTokens(copy);
-	if (!originals.some((text) => text.length) || fixed > budget) return undefined;
-	const maxTokens = fixed < cap ? cap : budget;
-	const variable = (tokens: number) => Math.max(1, tokens - fixed);
-	// JSON escaping makes the estimate larger than the text, so shrink until the estimate fits.
-	let ratio = Math.min(1, (maxTokens - fixed) / variable(estimateItemTokens(item)));
-	for (let attempt = 0; attempt < 8; attempt++) {
-		cut(ratio);
-		const tokens = estimateItemTokens(copy);
-		if (tokens <= maxTokens) return copy;
-		ratio *= ((maxTokens - fixed) / variable(tokens)) * 0.98;
-	}
-	cut(0);
-	return copy;
-}
+export const FABRIC_INSTRUCTION_TYPES: readonly string[] = ["pi-fabric-agent-message", "pi-fabric-inbox"];
 
 /**
  * From a list of Responses API input items, select the most recent retained
  * messages that fit within the token budget. Items are selected newest-first
  * (reverse order) and returned in their original chronological order.
  *
- * The newest user message is always kept: when it is larger than `maxItemTokens` it is cut to that size,
- * start and end kept around a marked cut, never skipped. Otherwise the model would see, after the checkpoint,
- * an older instruction as the latest one and answer it (tracker #25624 take 3; current codex-rs likewise
- * truncates rather than drops the newest retained message, compact_remote_v2.rs). Other oversized individual
- * items (> maxItemTokens) are skipped. A newest message whose images and framing alone exceed the budget keeps
- * nothing here; `selectRetainedMessages` reports it instead.
+ * The protected messages are kept whole, whatever their size, or the selection fails: never cut, never skipped.
+ * Other oversized individual items (> maxItemTokens) are skipped.
  */
 export function buildRetainedMessages(
 	input: readonly unknown[],
@@ -154,24 +110,32 @@ export function buildRetainedMessages(
 }
 
 export type RetainedSelection =
-	/** `sources`: the input position of each selected item. */
-	| { ok: true; items: unknown[]; sources: number[] }
 	/**
-	 * `protected-message-too-large`: the newest user message cannot be kept even cut (its images and framing alone
-	 * exceed the budget). `over-budget`: it can, but not beside a summary of `summaryTokens`.
+	 * `sources`: the input position of each selected item. `summaryDropped`: the latest earlier summary (kept when
+	 * there is no new one) did not fit beside the protected messages, so the selection carries no readable summary.
+	 */
+	| { ok: true; items: unknown[]; sources: number[]; summaryDropped?: true }
+	/**
+	 * `protected-message-too-large`: the protected messages alone exceed the budget. `over-budget`: they fit, but not
+	 * beside a summary of `summaryTokens`.
 	 */
 	| { ok: false; reason: "protected-message-too-large" | "over-budget" };
 
 /**
- * The retained messages beside a checkpoint. The protected newest user message is reserved first; a new text
- * summary of `summaryTokens`, if any, takes what it leaves, and older messages get the rest.
+ * The retained messages beside a checkpoint. The protected messages are reserved first, whole; a new text summary
+ * of `summaryTokens`, if any, takes what they leave, and older messages get the rest.
+ *
+ * Protected: the newest message the person wrote and the newest Fabric instruction, each known from its source.
+ * `people` are the input positions of the person's messages (Pi's `message` entries with role user, before
+ * conversion, or a previous checkpoint's record); `instructions` those of Fabric's inbound instructions. Pi shows
+ * extension messages, bash output and branch summaries as user items too: they are ordinary retained messages and
+ * never protected. Without `people` (no sources known), the newest user item is protected.
  *
  * `summaries` are the input positions of generated summary items, known from their source (a summary message
  * Pi projected, or a previous checkpoint's recorded `textSummaryIndex`), never from their text: such an item is
- * never the newest user message. Beside a new summary that incorporates it (`dropSummaries`) it is not retained
- * again; without one, the latest is kept next after the newest user message, so a native-only window still
- * carries the last readable summary. A message a person wrote, whatever it starts with, is an ordinary user
- * message.
+ * never protected. Beside a new summary that incorporates it (`dropSummaries`) it is not retained again; without
+ * one, the latest is kept next after the protected messages, so a native-only window still carries the last
+ * readable summary, and `summaryDropped` reports when it cannot.
  */
 export function selectRetainedMessages(
 	input: readonly unknown[],
@@ -181,56 +145,61 @@ export function selectRetainedMessages(
 		summaryTokens?: number;
 		summaries?: ReadonlySet<number>;
 		dropSummaries?: boolean;
+		people?: ReadonlySet<number>;
+		instructions?: ReadonlySet<number>;
 	} = {},
 ): RetainedSelection {
 	const budget = options.budget ?? RETAINED_MESSAGE_TOKEN_BUDGET;
 	const maxItemTokens = options.maxItemTokens ?? MAX_SINGLE_ITEM_TOKENS;
 	const reserve = options.summaryTokens ?? 0;
 	const summaries = options.summaries ?? new Set<number>();
-	let newestUser = -1;
-	for (let i = 0; i < input.length; i++) {
-		if (!isRecord(input[i]) || (input[i] as Record<string, unknown>).role !== "user" || summaries.has(i)) continue;
-		newestUser = i;
-	}
+	const newest = (accept: (index: number) => boolean) => {
+		let found = -1;
+		for (let i = 0; i < input.length; i++) {
+			if (!isRecord(input[i]) || (input[i] as Record<string, unknown>).role !== "user" || summaries.has(i)) continue;
+			if (accept(i)) found = i;
+		}
+		return found;
+	};
+	const protectedIndexes = new Set([
+		newest((i) => !options.people || options.people.has(i)),
+		newest((i) => !!options.instructions?.has(i)),
+	].filter((index) => index >= 0));
 	// Without a new summary, the latest earlier summary is the only readable record of what the opaque items
-	// replaced: it is kept next, after the newest user message, if it fits what that leaves.
+	// replaced: it is kept next, after the protected messages, if it fits what they leave.
 	let pinned = -1;
 	if (!options.dropSummaries) for (const i of summaries) if (i > pinned && isRetainedItem(input[i])) pinned = i;
 	// Filter to retained roles first.
 	const retained: Array<{ index: number; item: unknown; tokens: number }> = [];
 	for (let i = 0; i < input.length; i++) {
-		let item = input[i];
+		const item = input[i];
 		if (!isRetainedItem(item)) continue;
 		// A summary the new checkpoint's summary incorporates is not retained again.
 		if (options.dropSummaries && summaries.has(i)) continue;
-
-		let tokens = estimateItemTokens(item);
-		if (i === newestUser && tokens > Math.min(maxItemTokens, budget)) {
-			const cut = truncateUserMessage(item as Record<string, unknown>, Math.min(maxItemTokens, budget), budget);
-			// Never a window silently without its newest instruction.
-			if (!cut) return { ok: false, reason: "protected-message-too-large" };
-			item = cut;
-			tokens = estimateItemTokens(item);
-		} else if (tokens > maxItemTokens && i !== pinned) continue;
-
+		const tokens = estimateItemTokens(item);
+		// A protected message is kept whole, whatever its size, or not at all (below).
+		if (tokens > maxItemTokens && i !== pinned && !protectedIndexes.has(i)) continue;
 		retained.push({ index: i, item, tokens });
 	}
 
-	// Select from newest to oldest within what the newest user message (and a summary beside it) leaves; that
-	// message is always kept.
-	const kept = retained.find((entry) => entry.index === newestUser);
-	let remaining = budget - (kept?.tokens ?? 0) - reserve;
-	if (remaining < 0) return { ok: false, reason: reserve > 0 ? "over-budget" : "protected-message-too-large" };
-	const selected: typeof retained = kept ? [kept] : [];
+	// The protected messages first, whole; then a new summary; then, newest to oldest, what they leave.
+	const kept = retained.filter((entry) => protectedIndexes.has(entry.index));
+	const protectedTokens = kept.reduce((sum, entry) => sum + entry.tokens, 0);
+	// Never a window silently without the newest instruction, nor with part of it.
+	if (protectedTokens > budget) return { ok: false, reason: "protected-message-too-large" };
+	let remaining = budget - protectedTokens - reserve;
+	if (remaining < 0) return { ok: false, reason: "over-budget" };
+	const selected: typeof retained = [...kept];
 	const summary = retained.find((entry) => entry.index === pinned);
-	if (summary && summary.tokens <= remaining) {
+	const summaryKept = !!summary && summary.tokens <= remaining;
+	if (summaryKept) {
 		remaining -= summary.tokens;
 		selected.push(summary);
 	}
 
 	for (let i = retained.length - 1; i >= 0; i--) {
 		const entry = retained[i]!;
-		if (entry === kept || entry === summary) continue;
+		if (kept.includes(entry) || entry === summary) continue;
 		if (entry.tokens > remaining) break;
 		remaining -= entry.tokens;
 		selected.push(entry);
@@ -238,5 +207,8 @@ export function selectRetainedMessages(
 
 	// Return in original chronological order.
 	selected.sort((left, right) => left.index - right.index);
-	return { ok: true, items: selected.map((entry) => structuredClone(entry.item)), sources: selected.map((entry) => entry.index) };
+	return {
+		ok: true, items: selected.map((entry) => structuredClone(entry.item)), sources: selected.map((entry) => entry.index),
+		...(pinned >= 0 && !summaryKept ? { summaryDropped: true as const } : {}),
+	};
 }

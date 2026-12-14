@@ -790,7 +790,7 @@ describe("compaction affinity recovery", () => {
 	// Two Responses checkpoints: no single-summary shortcut, so recovery recompacts the transcript. That V2 call
 	// writes its text summary like any other checkpoint, from the same masked recovered transcript.
 	for (const summaryFails of [false, true]) {
-		test(`consecutive v2: the recompaction after a 409 ${summaryFails ? "reports a native-only result when its summary fails" : "carries Pi's text summary of the recovered transcript, and the resend replays it"}`, async () => {
+		test(`consecutive v2: the recompaction after a 409 ${summaryFails ? "is declined when its summary fails: no checkpoint, no resend, an error notice" : "carries Pi's text summary of the recovered transcript, and the resend replays it"}`, async () => {
 			const runs: Array<{ previousSummary?: string; messages: unknown[] }> = [];
 			const maskCodename = (messages: unknown[]) => messages.map((message) => JSON.parse(JSON.stringify(message).replaceAll("HERON-7", "HERON-MASKED")));
 			const h = harness(true, "v2", model, createCheckpointSummaryGenerator(async (args) => {
@@ -821,11 +821,13 @@ describe("compaction affinity recovery", () => {
 			expect(JSON.stringify(runs[0]!.messages)).toContain("middle answer");
 			expect(JSON.stringify(runs[0]!.messages)).not.toContain(NATIVE_COMPACTION_FALLBACK_SUMMARY);
 			const fresh = boundary.entries.find((entry) => entry.type === "compaction")!;
-			const warnings = h.notes.filter((note) => note.text.includes("without a text summary"));
+			const warnings = h.notes.filter((note) => note.text.includes("native compaction declined"));
 			if (summaryFails) {
-				expect(fresh.summary).toBe(NATIVE_COMPACTION_FALLBACK_SUMMARY);
-				expect(fresh.details).toMatchObject({ textSummary: false, textSummaryReason: "compact-failed" });
-				expect(warnings.map((note) => note.level)).toEqual(["warning"]);
+				// Before: a native-only checkpoint was committed and resent. Now: none, and recovery is blocked loudly.
+				expect(fresh).toBeUndefined();
+				expect(warnings.map((note) => note.text)).toEqual(["pi-better-compaction: native compaction declined (text summary: compact-failed): without a readable summary the checkpoint would keep earlier decisions only in the provider's opaque item; no checkpoint was written"]);
+				expect(await h.call("agent_before_settle", {}, branch)).toBeUndefined();
+				expect(h.notes.some((note) => note.level === "error" && note.text.includes("compaction-affinity-recovery:"))).toBe(true);
 				return;
 			}
 			// Before: the placeholder, with neither a summary nor a reason.
@@ -1231,8 +1233,10 @@ describe("compaction affinity recovery", () => {
 		expect(hasSignedItem(await h.call("before_provider_request", { payload: piPayload(branch) }, branch))).toBe(true);
 		commit(branch, await h.call("turn_end", turnEnd(AFFINITY_409), branch));
 		expect(await h.call("agent_before_settle", {}, branch)).toEqual({ continue: true });
-		expect(await h.call("before_provider_request", { payload: piPayload(branch) }, branch)).toBeUndefined();
-		expect(JSON.stringify(piPayload(branch))).toContain("Cat is Biscuit.");
+		// Pi's own payload, sent as masked clones of the branch (the masking hook here answers with unchanged clones).
+		const resent = await h.call("before_provider_request", { payload: piPayload(branch) }, branch);
+		expect(resent).toEqual(piPayload(branch));
+		expect(JSON.stringify(resent)).toContain("Cat is Biscuit.");
 	});
 
 	test("with no plain text and a failed recompaction, the block is retired and the user is told to /compact or retry", async () => {

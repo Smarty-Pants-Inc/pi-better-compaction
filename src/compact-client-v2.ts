@@ -46,14 +46,21 @@ export type V2CompactionFailureReason =
 	| "multiple-compaction-outputs"
 	| "stream-parse-error"
 	| "retries-exhausted"
-	// Not sent: the newest user message cannot be kept beside the checkpoint (fitting-prefix).
-	| "protected-message-too-large";
+	// Declined by fitting-prefix, never committed. Not sent: the protected messages cannot be kept whole beside
+	// the checkpoint.
+	| "protected-message-too-large"
+	// No text summary for the window (`summaryReason` says why): its earlier decisions would be only in the opaque item.
+	| "text-summary-unavailable"
+	// No new text summary, and the earlier summary does not fit beside the protected messages.
+	| "summary-not-kept";
 
 export type V2CompactionFailure = {
 	ok: false;
 	reason: V2CompactionFailureReason;
 	status?: number;
 	errorMessage?: string;
+	/** `text-summary-unavailable` only: the summary's content-free reason. */
+	summaryReason?: string;
 };
 
 export type V2CompactionResult = V2CompactionSuccess | V2CompactionFailure;
