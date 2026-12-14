@@ -145,6 +145,8 @@ export type NativeCompactionDetails = NativeCompactionIdentity & {
 	keepResponse?: boolean;
 	/** Only native spills: source tool identity and position of its reference in compactedWindow. */
 	spills?: { toolCallId: string; timestamp: number; index: number }[];
+	/** Position in compactedWindow of the newest message the person wrote, carried to the next compaction. */
+	newestUserIndex?: number;
 	strategy: CompactionStrategy;
 	compactedWindow: unknown[];
 	compactResponseId?: string;
@@ -281,6 +283,8 @@ export function isNativeCompactionDetails(value: unknown): value is NativeCompac
 			isRecord(spill) && isNonEmptyString(spill.toolCallId) && isFiniteNonNegativeNumber(spill.timestamp) &&
 			Number.isSafeInteger(spill.index)))) &&
 		Array.isArray(value.compactedWindow) &&
+		(value.newestUserIndex === undefined || (Number.isSafeInteger(value.newestUserIndex) &&
+			(value.newestUserIndex as number) >= 0 && (value.newestUserIndex as number) < value.compactedWindow.length)) &&
 		value.compactedWindow.every(isCompactedWindowItem) &&
 		isNonEmptyString(value.createdAt) &&
 		(value.compactResponseId === undefined || isNonEmptyString(value.compactResponseId)) &&
