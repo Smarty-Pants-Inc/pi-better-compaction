@@ -22,6 +22,7 @@ export type NativeFallbackFailureReason =
 	| "aborted"
 	| "empty-summary"
 	| "refused-summary"
+	| "unchecked-summary"
 	| "compact-failed";
 
 export type NativeFallbackResult =
@@ -90,28 +91,39 @@ function toErrorMessage(error: unknown): string {
 // text; only the provider's event stream marks it (an escaped quote cannot match here).
 const REFUSAL_EVENT = /"type"\s*:\s*"(?:response\.refusal\.(?:delta|done)|refusal)"/;
 
-/** Pi's summary requests through the host's own model stream, keeping each reply and a refusal mark. */
+/**
+ * Pi's summary requests through the host's own model stream, keeping each reply and the provider
+ * bodies it arrived in. The request is pinned to HTTP (Codex tries a WebSocket first otherwise),
+ * so every body passes the fetch hook; a reply whose body was not seen is not accepted.
+ */
 function checkedStream(ctx: ExtensionContext) {
 	const registry = ctx.modelRegistry as { streamSimple?: (...args: Parameters<NativeStreamFn>) => AssistantMessageEventStream };
 	if (typeof registry.streamSimple !== "function") return undefined;
-	const replies: Promise<AssistantMessage>[] = [];
-	const refusals: Promise<boolean>[] = [];
+	const calls: { reply: Promise<AssistantMessage>; bodies: Promise<boolean>[] }[] = [];
 	const streamFn: NativeStreamFn = (model, context, options) => {
 		const send = options?.fetch ?? globalThis.fetch;
-		const stream = registry.streamSimple!(model, context, { ...options, fetch: (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+		const bodies: Promise<boolean>[] = [];
+		const stream = registry.streamSimple!(model, context, { ...options, transport: "sse", fetch: (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
 			const response = await send(input, init);
 			if (!response.body) return response;
 			const [body, copy] = response.body.tee();
-			refusals.push(new Response(copy).text().then(text => REFUSAL_EVENT.test(text), () => false));
+			bodies.push(new Response(copy).text().then(text => REFUSAL_EVENT.test(text), () => false));
 			return new Response(body, response);
 		}) as typeof fetch });
-		replies.push(stream.result());
+		calls.push({ reply: stream.result(), bodies });
 		return stream;
 	};
-	const rejected = async (): Promise<"empty-summary" | "refused-summary" | undefined> => {
-		if ((await Promise.all(refusals)).some(Boolean)) return "refused-summary";
-		const accepted = (await Promise.all(replies)).filter(reply => reply.stopReason !== "error" && reply.stopReason !== "aborted");
-		return accepted.some(reply => !reply.content.some(block => block.type === "text" && block.text.trim())) ? "empty-summary" : undefined;
+	const rejected = async (): Promise<"empty-summary" | "refused-summary" | "unchecked-summary" | undefined> => {
+		let unchecked = false;
+		for (const call of calls) {
+			if ((await Promise.all(call.bodies)).some(Boolean)) return "refused-summary";
+			const reply = await call.reply;
+			if (reply.stopReason === "error" || reply.stopReason === "aborted") continue;
+			if (!reply.content.some(block => block.type === "text" && block.text.trim())) return "empty-summary";
+			// Another transport, or a provider that ignores the fetch option: a refusal could not be seen.
+			if (!call.bodies.length) unchecked = true;
+		}
+		return unchecked ? "unchecked-summary" : undefined;
 	};
 	return { streamFn, rejected };
 }

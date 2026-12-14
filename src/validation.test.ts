@@ -293,6 +293,8 @@ function createContext(args: {
 	registryModels?: Array<{ provider: string; id: string }>;
 	authBaseUrl?: string;
 	sessionFile?: string;
+	/** The host's model stream; Pi's real provider code by default. */
+	streamSimple?: (model: never, context: never, options?: Record<string, unknown>) => unknown;
 } = {}) {
 	const branchEntries = args.branchEntries ?? [];
 	const model = args.model ?? defaultModel;
@@ -308,8 +310,8 @@ function createContext(args: {
 				(args.registryModels ?? []).find((entry) => entry.provider === provider && entry.id === modelId),
 			getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "sk-test-native-compaction", baseUrl: args.authBaseUrl }),
 			// The host's model stream: Pi's real provider code, with the host's request-time key.
-			streamSimple: (model: never, context: never, options?: Record<string, unknown>) =>
-				streamSimple(model, context, { ...options, apiKey: "sk-test-summary" }),
+			streamSimple: args.streamSimple ?? ((model: never, context: never, options?: Record<string, unknown>) =>
+				streamSimple(model, context, { ...options, apiKey: "sk-test-summary" })),
 		},
 		sessionManager: {
 			getBranch: () => branchEntries,
@@ -2553,7 +2555,10 @@ function summaryEndpoint(reply: { text: string } | { refusal: string }) {
 
 // A fresh Responses branch (no native checkpoint) and Pi's preparation for it. Pi's default
 // compaction, run when the hook returns nothing, is Pi's real compact() through the host stream.
-async function compactFreshBranch(args: { endpoint: ReturnType<typeof summaryEndpoint>; summarize: string[]; kept?: TestSessionEntry[] }) {
+async function compactFreshBranch(args: {
+	endpoint: ReturnType<typeof summaryEndpoint>; summarize: string[]; kept?: TestSessionEntry[];
+	streamSimple?: Parameters<typeof createContext>[0]["streamSimple"];
+}) {
 	const model = { ...defaultModel, baseUrl: args.endpoint.baseUrl, contextWindow: 128_000, maxTokens: 32_000,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
 	const hooks = await loadHookHarness({ piCompact: true, config: { responsesNativeNewChains: false },
@@ -2567,7 +2572,7 @@ async function compactFreshBranch(args: { endpoint: ReturnType<typeof summaryEnd
 		settings: { enabled: true, reserveTokens: 32_768, keepRecentTokens: 20_000 },
 	};
 	const signal = new AbortController().signal;
-	const ctx = createContext({ model, branchEntries: [...summarized, ...kept],
+	const ctx = createContext({ model, branchEntries: [...summarized, ...kept], streamSimple: args.streamSimple,
 		sessionFile: join(mkdtempSync(join(tmpdir(), "pbc-gate-")), "session.jsonl") });
 	type Compaction = { summary: string; details?: { strategy?: string; compactedWindow?: unknown[] } };
 	const result = await hooks.sessionBeforeCompact({ reason: "threshold", willRetry: false, signal, preparation }, ctx) as
@@ -2628,6 +2633,25 @@ test.each([
 		expect(sent).toHaveLength(1);
 		expect(appended?.details?.strategy).toBe(NATIVE_COMPACTION_STRATEGY_V2);
 		expect(hooks.fallbackCalls.at(-1)?.outcome).toEqual({ ok: false, reason: "refusal" in reply ? "refused-summary" : "empty-summary" });
+		expect(hooks.v2CompactCalls).toHaveLength(1);
+	} finally {
+		endpoint.stop();
+	}
+});
+
+test("a summary whose provider body was never seen is not accepted: the branch compacts natively", async () => {
+	const endpoint = summaryEndpoint({ text: "## Goal\nKeep going." });
+	try {
+		// A host stream that ignores the fetch option (another transport, or a provider of its own):
+		// a refusal in its reply could not be detected.
+		const { appended, hooks, sent } = await compactFreshBranch({ endpoint, summarize: ["Short history."],
+			streamSimple: (model, context, options) => {
+				const { fetch: _ignored, ...rest } = options ?? {};
+				return streamSimple(model, context, { ...rest, apiKey: "sk-test-summary" });
+			} });
+		expect(sent).toHaveLength(1);
+		expect(hooks.fallbackCalls.at(-1)?.outcome).toEqual({ ok: false, reason: "unchecked-summary" });
+		expect(appended?.details?.strategy).toBe(NATIVE_COMPACTION_STRATEGY_V2);
 		expect(hooks.v2CompactCalls).toHaveLength(1);
 	} finally {
 		endpoint.stop();
