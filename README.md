@@ -51,6 +51,7 @@ If the file doesn't exist, all defaults apply. The extension never creates this 
   "responsesCompactApis": ["openai-responses", "openai-codex-responses"],
   "allowCompactionContinuityBreak": false,
   "retainedMessageMaxItemTokens": 32768,
+  "responsesNativeNewChains": false,
 
   // Debug & logging
   "notifyOnLoad": false,
@@ -89,6 +90,7 @@ The effective limit stays between `contextWindow - reserveTokens` and `contextWi
 | `responsesCompactApis` | `string[]` | `["openai-responses", "openai-codex-responses"]` | Which Responses APIs use native compaction. Can only narrow the built-in set; unknown entries are ignored with a warning. |
 | `allowCompactionContinuityBreak` | `boolean` | `false` | Allow restarting native compaction even if the latest non-native compaction has no readable summary. This can lose context. It never permits replay of an incompatible native window. |
 | `retainedMessageMaxItemTokens` | `number` | `32768` | Streaming compaction protocol only: a user/developer/system message estimated (JSON length / 4) above this many tokens is not kept beside the compaction blob. codex-rs uses 10000; the higher default keeps a host's long first prompt (for example a ~45 KB task envelope). |
+| `responsesNativeNewChains` | `boolean` | `false` | Responses APIs only. `false`: a branch whose latest compaction is not a native Responses checkpoint compacts as if its API were not in `responsesCompactApis` (pi's text summary, or `compactionModel` when set; no native request, no inline compaction); a branch that already has one continues natively. `true`: also start new native chains. |
 | `notifyOnLoad` | `boolean` | `false` | Show a notification in the TUI when the extension loads. |
 | `debug` | `boolean` | `false` | Write lifecycle and compaction-event debug artifacts. |
 | `logProviderPayloads` | `boolean` | `false` | Write `before_provider_request` payload artifacts. |

@@ -341,6 +341,7 @@ async function loadHookHarness(options: HookHarnessOptions = {}): Promise<{
 				config: {
 					...DEFAULT_EXTENSION_CONFIG,
 					responsesCompactApis: [...DEFAULT_EXTENSION_CONFIG.responsesCompactApis],
+					responsesNativeNewChains: true,
 					...(options.config ?? {}),
 				},
 				source: undefined,
@@ -2415,4 +2416,88 @@ test.each(["v1", "v2"] as const)("a cold compaction right after a Stop keeps the
 	const calls = version === "v2" ? hooks.v2CompactCalls : hooks.compactCalls;
 	const sent = JSON.stringify(calls[0]!.request);
 	expect(sent).toContain("Partial report\\n\\nHalted.");
+});
+
+// Stopgap: a Responses branch without a native latest checkpoint compacts with Pi's own
+// summary at every entry point; a native chain and the Anthropic route behave as before.
+test("responsesNativeNewChains=false: new Responses chains use Pi's summary, native chains are unchanged", async () => {
+	expect(DEFAULT_EXTENSION_CONFIG.responsesNativeNewChains).toBe(false);
+	const compactionItem = { type: "compaction", id: "cmp_gate", encrypted_content: "opaque" };
+	const options = { v2CompactResult: { ok: true, compactionItem } };
+	const gated = await loadHookHarness({ ...options, config: { responsesNativeNewChains: false } });
+	const today = await loadHookHarness(options);
+	const compactEvent = (reason: string, firstKeptEntryId: string) => ({
+		reason, willRetry: reason === "overflow", signal: new AbortController().signal,
+		preparation: { firstKeptEntryId, tokensBefore: 3500, messagesToSummarize: [], turnPrefixMessages: [] },
+	});
+	const offer = (hooks: typeof gated, ctx: ReturnType<typeof createContext>) => {
+		let claims = 0;
+		for (const handle of hooks.offers.values()) {
+			handle({ ctx, event: { signal: new AbortController().signal }, model: ctx.model, claim: () => claims++ });
+		}
+		return claims;
+	};
+
+	// (a) Fresh session: no claim, no native request; Pi's summary method (no compactionModel: Pi's default) for manual, threshold and overflow.
+	const model = { ...defaultModel, contextWindow: 4000, maxTokens: 1000 };
+	const reply = createAssistantEntry("a", [createTextBlock("OK")], model);
+	reply.message!.usage = { input: 2899, output: 100, totalTokens: 2999 };
+	const fresh = [createUserEntry("seed", "seed"), reply, createUserEntry("next", "continue")];
+	expect(offer(gated, createContext({ model, branchEntries: fresh }))).toBe(0);
+	for (const reason of ["manual", "threshold", "overflow"]) {
+		expect(await gated.sessionBeforeCompact(compactEvent(reason, "next"), createContext({ model, branchEntries: fresh }))).toBeUndefined();
+	}
+	// The inline preflight also leaves Pi's request alone (it would compact inline today).
+	const settings = SettingsManager.inMemory({ compaction: { modelOverrides: {
+		[`${model.provider}/${model.id}`]: { inputLimit: 3000, reserveTokens: 1000 },
+	} } });
+	const create = spyOn(SettingsManager, "create").mockReturnValue(settings);
+	try {
+		const input = await serializeResponsesInput(model, fresh.map(toReplayMessage));
+		expect(await gated.beforeProviderRequest({ payload: { model: model.id, input } }, createContext({ model, branchEntries: fresh })))
+			.toBeUndefined();
+		expect(gated.v2CompactCalls).toHaveLength(0);
+		expect(gated.compactCalls).toHaveLength(0);
+		expect(gated.fallbackCalls).toHaveLength(3);
+		expect(offer(today, createContext({ model, branchEntries: fresh }))).toBe(2);
+		await today.beforeProviderRequest({ payload: { model: model.id, input } }, createContext({ model, branchEntries: fresh }));
+		expect(today.v2CompactCalls).toHaveLength(1);
+
+		// A configured compactionModel still summarizes, as for an API without native compaction.
+	const withModel = await loadHookHarness({ ...options, config: { responsesNativeNewChains: false, compactionModel: "google/gemini-2.5-flash" },
+		nativeFallbackResult: { ok: true, result: { summary: "model summary" }, model: { provider: "google", id: "gemini-2.5-flash" } } });
+	expect(await withModel.sessionBeforeCompact(compactEvent("overflow", "next"), createContext({ model, branchEntries: fresh })))
+		.toEqual({ compaction: { summary: "model summary" } });
+	expect(withModel.v2CompactCalls).toHaveLength(0);
+
+	// (b) Latest compaction is a native Responses checkpoint: claim, compaction and replay exactly as today.
+		const checkpoint = createCompactionEntry({ id: "cp", firstKeptEntryId: "next", model, compactedWindow: [compactionItem] });
+		const native = [...fresh, checkpoint, createUserEntry("after", "after")];
+		expect(offer(gated, createContext({ model, branchEntries: native }))).toBe(2);
+		const replay = await buildPiReplayPayload({ model, branchEntries: native, compactionEntry: checkpoint, instructions: "", freshPreamble: "fresh" });
+		const replayed = [gated, today].map(hooks => hooks.beforeProviderRequest({ payload: structuredClone(replay) }, createContext({ model, branchEntries: native })));
+		const [gatedReplay, todayReplay] = await Promise.all(replayed);
+		expect(JSON.stringify(gatedReplay)).toContain("opaque");
+		expect(JSON.stringify(gatedReplay)).toBe(JSON.stringify(todayReplay));
+		const compacted = [] as unknown[];
+		for (const hooks of [gated, today]) {
+			const result = await hooks.sessionBeforeCompact(compactEvent("manual", "after"), createContext({ model, branchEntries: native })) as
+				{ compaction: { details: { strategy: string; compactedWindow: unknown[] } } };
+			expect(result.compaction.details.strategy).toBe(NATIVE_COMPACTION_STRATEGY_V2);
+			compacted.push({ ...result.compaction, details: { ...result.compaction.details, createdAt: undefined } });
+		}
+		expect(compacted[0]).toEqual(compacted[1]);
+		expect(gated.v2CompactCalls).toHaveLength(1);
+	} finally {
+		create.mockRestore();
+	}
+
+	// (c) Anthropic route: unchanged, its native request is still sent on a fresh session.
+	const anthropicModel = { ...defaultModel, provider: "anthropic", api: "anthropic-messages", id: "claude-haiku", baseUrl: "https://api.anthropic.com" };
+	const anthropicFresh = [createUserEntry("au", "seed"), createUserEntry("an", "next")];
+	for (const hooks of [gated, today]) {
+		await hooks.sessionBeforeCompact(compactEvent("manual", "an"), createContext({ model: anthropicModel, branchEntries: anthropicFresh }));
+	}
+	expect(gated.anthropicCalls).toHaveLength(1);
+	expect(today.anthropicCalls).toHaveLength(1);
 });

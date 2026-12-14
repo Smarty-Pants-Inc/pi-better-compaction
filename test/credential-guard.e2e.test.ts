@@ -166,8 +166,8 @@ const text = (value: unknown) => JSON.stringify(value);
 
 describe("credential guard, end to end with a real Pi", () => {
 	const paths = [
-		{ name: "compact endpoint", config: { compactionVersion: "v1" }, kind: "compact-endpoint" },
-		{ name: "streamed compaction", config: { compactionVersion: "v2" }, kind: "compact-stream" },
+		{ name: "compact endpoint", config: { compactionVersion: "v1", responsesNativeNewChains: true }, kind: "compact-endpoint" },
+		{ name: "streamed compaction", config: { compactionVersion: "v2", responsesNativeNewChains: true }, kind: "compact-stream" },
 		{
 			name: "configured compaction model",
 			config: { responsesCompactApis: [], compactionModel: "recorder/recorder-summary" },
@@ -194,7 +194,7 @@ describe("credential guard, end to end with a real Pi", () => {
 	}
 
 	test("without a masking hook the package sends nothing and Pi compacts on its own", async () => {
-		const run = await runSession({ guard: false, config: { compactionVersion: "v2" } });
+		const run = await runSession({ guard: false, config: { compactionVersion: "v2", responsesNativeNewChains: true } });
 
 		expect(run.compactions.map((c) => c.success)).toEqual([true, true]);
 		expect(run.recorded.filter((r) => r.kind !== "turn")).toEqual([]);
