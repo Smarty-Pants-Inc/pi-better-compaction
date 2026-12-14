@@ -142,6 +142,27 @@ export type NativeCompactionDetails = NativeCompactionIdentity & {
 	keepResponse?: boolean;
 	/** Only native spills: source tool identity and position of its reference in compactedWindow. */
 	spills?: { toolCallId: string; timestamp: number; index: number }[];
+	/**
+	 * Responses V2 only: whether Pi's own text summary of the compacted range opens compactedWindow (the
+	 * provider's item need not carry every fact). Content-free: its size, its position, or why there is none.
+	 */
+	textSummary?: boolean;
+	textSummaryChars?: number;
+	textSummaryIndex?: number;
+	textSummaryReason?: string;
+	/**
+	 * Responses V2 only: the positions in compactedWindow of the messages the person wrote, known from their source
+	 * when the window was built. Pi shows extension messages, bash output and branch summaries as user items too;
+	 * the next checkpoint protects the newest of these positions, not the newest user item. Absent on older entries.
+	 */
+	personIndexes?: number[];
+	/** Responses V2 only: the positions in compactedWindow of Fabric's inbound instructions, known from their source. */
+	instructionIndexes?: number[];
+	/**
+	 * Responses V2 only: for each compactedWindow item, the session entry it was serialized from (null: the
+	 * summary, the opaque item, or unknown), so a later context_edit can be applied to the window on replay.
+	 */
+	entryIds?: (string | null)[];
 	strategy: CompactionStrategy;
 	compactedWindow: unknown[];
 	compactResponseId?: string;
@@ -265,6 +286,12 @@ export function isNativeCompactionIdentity(value: unknown): value is NativeCompa
 	);
 }
 
+/** Absent, or positions inside the window. */
+function isWindowPositions(value: unknown, window: unknown): boolean {
+	return value === undefined || (Array.isArray(value) && Array.isArray(window) && value.every((index) =>
+		Number.isSafeInteger(index) && index >= 0 && index < window.length));
+}
+
 export function isNativeCompactionDetails(value: unknown): value is NativeCompactionDetails {
 	if (!isRecord(value)) {
 		return false;
@@ -278,6 +305,13 @@ export function isNativeCompactionDetails(value: unknown): value is NativeCompac
 			isRecord(spill) && isNonEmptyString(spill.toolCallId) && isFiniteNonNegativeNumber(spill.timestamp) &&
 			Number.isSafeInteger(spill.index)))) &&
 		Array.isArray(value.compactedWindow) &&
+		(value.textSummary === undefined || typeof value.textSummary === "boolean") &&
+		(value.textSummaryIndex === undefined || (Number.isSafeInteger(value.textSummaryIndex) &&
+			(value.textSummaryIndex as number) >= 0 && (value.textSummaryIndex as number) < value.compactedWindow.length)) &&
+		isWindowPositions(value.personIndexes, value.compactedWindow) &&
+		isWindowPositions(value.instructionIndexes, value.compactedWindow) &&
+		(value.entryIds === undefined || (Array.isArray(value.entryIds) && value.entryIds.length === value.compactedWindow.length &&
+			value.entryIds.every((id) => id === null || isNonEmptyString(id)))) &&
 		value.compactedWindow.every(isCompactedWindowItem) &&
 		isNonEmptyString(value.createdAt) &&
 		(value.compactResponseId === undefined || isNonEmptyString(value.compactResponseId)) &&

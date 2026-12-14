@@ -776,10 +776,11 @@ describe("runtime", () => {
 		expect(await h.call("before_provider_request", { payload: other }, h.context(opus, branch))).toBeUndefined();
 	});
 
-	test("a failed server compaction falls back to Pi's compaction", async () => {
+	test("a failed server compaction falls back to Pi's compaction method on masked clones, never Pi's default", async () => {
 		const h = harness({ ok: false, reason: "request-failed", status: 400, errorMessage: "no" });
 		const result = await h.call("session_before_compact", compactEvent([userEntry("u1", "x").message]), h.context(opus, []));
 		expect(h.fallbackCalls).toHaveLength(1);
-		expect(result).toBeUndefined();
+		// The stubbed fallback writes nothing: nothing is compacted rather than handed to Pi's default compaction.
+		expect(result).toEqual({ cancel: true });
 	});
 });

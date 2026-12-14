@@ -137,6 +137,13 @@ export type SerializeResponsesMessagesOptions = {
 	includeInstructionsInInput?: boolean;
 	/** Native prefix planning: all items emitted by one message share one boundary. */
 	messageStarts?: Map<number, Message>;
+	/**
+	 * The message each boundary was serialized from, before Pi's conversion: Pi shows extension messages, bash
+	 * output, branch and compaction summaries to the model as `role: "user"`, so only this source says which user
+	 * items the person wrote (`role: "user"`) and which one is a generated summary (`compactionSummary`). A
+	 * boundary with no source (a stub for an interrupted call) has no entry.
+	 */
+	messageSources?: Map<number, AgentMessage>;
 	/** Replay only: emit and index the developer items backed by persisted section patches. */
 	sectionUpdates?: Map<number, ResponsesInputMessageItem>;
 	/** Parity comparison only: match older Pi's readable foreign thinking items. */
@@ -310,6 +317,7 @@ export function serializeMessagesToCompactRequest<TApi extends Api>(args: {
 	messages: AgentMessage[];
 	instructions: string;
 	messageStarts?: Map<number, Message>;
+	messageSources?: Map<number, AgentMessage>;
 	grammarTools?: GrammarTools;
 	stoppedReplies?: boolean;
 }): NativeCompactionRequestBody {
@@ -317,6 +325,7 @@ export function serializeMessagesToCompactRequest<TApi extends Api>(args: {
 		model: args.model.id,
 		input: serializeMessagesToResponsesInput(args.model, args.messages, {
 			messageStarts: args.messageStarts,
+			messageSources: args.messageSources,
 			grammarTools: args.grammarTools,
 			stoppedReplies: args.stoppedReplies,
 		}),
@@ -338,7 +347,10 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 	messages: AgentMessage[],
 	options: SerializeResponsesMessagesOptions = {},
 ): ResponsesInputItem[] {
-	const llmMessages = convertToLlm(options.stoppedReplies ? projectStoppedReplies(messages) : messages);
+	// Converted one by one (Pi's conversion is per message), so each converted message knows its source.
+	const sources = new Map<Message, AgentMessage>();
+	const llmMessages = (options.stoppedReplies ? projectStoppedReplies(messages) : messages).flatMap((source) =>
+		convertToLlm([source]).map((message) => (sources.set(message, source), message)));
 	const transformedMessages = transformMessagesForResponses(llmMessages, !!options.messageStarts);
 	const input: ResponsesInputItem[] = [];
 
@@ -357,6 +369,9 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 		// An orphan from an interrupted turn and its compatibility stub are
 		// one completed group for splitting, just like a call with a result.
 		options.messageStarts?.set(input.length, message);
+		const source = sources.get(message);
+		if (source) options.messageSources?.set(input.length, source);
+		else options.messageSources?.delete(input.length);
 		if (message.role === "user") {
 			const item = serializeUserMessage(message, model);
 			if (item) input.push(item);
@@ -397,6 +412,7 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 	}
 
 	options.messageStarts?.delete(input.length); // A skipped final message emitted no items.
+	options.messageSources?.delete(input.length);
 	if (options.messageIndexOut) options.messageIndexOut.value = messageIndex;
 	return input;
 }

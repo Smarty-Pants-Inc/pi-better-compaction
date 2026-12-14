@@ -193,10 +193,11 @@ describe("credential guard, end to end with a real Pi", () => {
 		}, 60_000);
 	}
 
-	test("without a masking hook the package sends nothing and Pi compacts on its own", async () => {
+	test("without a masking hook nothing is sent and nothing is compacted: Pi's own compaction would send the raw history", async () => {
 		const run = await runSession({ guard: false, config: { compactionVersion: "v2" } });
 
-		expect(run.compactions.map((c) => c.success)).toEqual([true, true]);
+		// Before: Pi compacted on its own, sending the unmasked history to the model.
+		expect(run.compactions.map((c) => c.success)).toEqual([false, false]);
 		expect(run.recorded.filter((r) => r.kind !== "turn")).toEqual([]);
 		expect(run.notices.some((n) => n.includes("no masking hook answered credential-guard:mask:1"))).toBe(true);
 	}, 60_000);

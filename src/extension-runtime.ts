@@ -49,6 +49,7 @@ import { MASK_MESSAGES_EVENT, requestMaskedMessages, type MessageMasker } from "
 import { executeV2Compaction } from "./compact-client-v2";
 import { loadExtensionConfig } from "./config";
 import {
+	buildAffinityRetiredBranch,
 	buildAffinityRetiredSessionMessages,
 	buildAffinitySafePayload,
 	COMPACTION_AFFINITY_RETIRED_ENTRY,
@@ -62,15 +63,22 @@ import {
 import { writeDebugArtifact } from "./debug";
 import { findLatestCompactionEntry, resolveLatestNativeCompactionEntry } from "./details-store";
 import { runNativeFallbackCompaction } from "./native-fallback";
+import { checkpointSummaryItem, createCheckpointSummaryGenerator, type GenerateCheckpointSummary } from "./checkpoint-summary";
 import {
 	alignPrunedInput,
 	extractFreshAuthoritativePreamble,
 	rewriteResponsesPayloadWithNativeReplay,
+	collectLiveTailMessages,
 	serializeLiveTailToResponsesInput,
+	correctCompactedWindow,
+	maskedPiPayload,
+	projectionEntryIds,
+	sendableItems,
 	serializeNativeReplayTail,
 } from "./payload-rewrite";
 import { getCompactionRequestExtras, getHistoryProjection, rememberRequestContext } from "./request-context-cache";
-import { compactFittingPrefix, estimateInput, InputBoundary, inputLimit, refusedBeforeOutput, sizeRequest } from "./fitting-prefix";
+import { compactFittingPrefix, estimateInput, InputBoundary, inputLimit, refusedBeforeOutput, sizeRequest, type TextSummaryOutcome } from "./fitting-prefix";
+import { FABRIC_INSTRUCTION_TYPES } from "./retained-messages";
 import {
 	isResponsesCompatiblePayload,
 	isSupportedApi,
@@ -103,6 +111,8 @@ type ResponsesCompactOutcome =
 	/** No masking hook answered: nothing was sent, and Pi runs its own compaction. */
 	| { outcome: "unguarded" }
 	| { outcome: "blocked" }
+	/** KEPT or DECLINED: this checkpoint cannot keep the protected messages and a readable record; nothing written. */
+	| { outcome: "declined"; reason: string }
 	| { outcome: "failed" };
 
 export type ExtensionRuntimeDependencies = {
@@ -111,6 +121,8 @@ export type ExtensionRuntimeDependencies = {
 	executeV2Compaction: typeof executeV2Compaction;
 	runNativeFallbackCompaction: typeof runNativeFallbackCompaction;
 	executeAnthropicCompaction: typeof executeAnthropicCompaction;
+	/** Pi's text summary kept beside each opaque Responses checkpoint (checkpoint-summary.ts). */
+	generateCheckpointSummary?: GenerateCheckpointSummary;
 	/** The launcher's per-launch route mask; default: read beside Pi's agent files. */
 	readRouteMask?: () => RouteMask;
 };
@@ -145,6 +157,8 @@ type RuntimeState = {
 	/** Append a custom session entry (Pi's appendEntry). */
 	record?: (customType: string, data: unknown) => void;
 	pendingInline?: NativeCompactionDetails;
+	/** Pi's text summary of the pending inline checkpoint, committed with it. */
+	pendingInlineSummary?: string;
 	measuring?: boolean;
 	seenRequest?: boolean;
 	inputLimits?: Map<string, number>;
@@ -219,6 +233,7 @@ const DEFAULT_DEPENDENCIES: ExtensionRuntimeDependencies = {
 	executeV2Compaction,
 	runNativeFallbackCompaction,
 	executeAnthropicCompaction,
+	generateCheckpointSummary: createCheckpointSummaryGenerator(),
 };
 
 function buildCompactionRequestMeta(event: SessionBeforeCompactEvent): NativeCompactionRequestMeta {
@@ -269,14 +284,36 @@ export function buildSessionMessages(ctx: Pick<ExtensionContext, "sessionManager
 	throw new Error("session manager exposes neither buildSessionContext nor buildSessionProjection");
 }
 
-function notifyWarning(ctx: ExtensionContext, message: string): void {
+/**
+ * A notice that is never silent, on every occurrence: the UI if there is one (and stderr too in RPC mode), else
+ * stderr. Every decline, refusal and fallback notice goes through here.
+ */
+function notifyLoud(ctx: ExtensionContext, message: string, level: "info" | "warning" | "error" = "warning"): void {
 	if (ctx.hasUI) {
-		ctx.ui.notify(`${EXTENSION_ID}: ${message}`, "warning");
+		ctx.ui.notify(`${EXTENSION_ID}: ${message}`, level);
+		if ((ctx as { mode?: unknown }).mode !== "rpc") return;
 	}
+	try {
+		process.stderr.write(`${EXTENSION_ID}: ${level}: ${message}\n`);
+	} catch { /* A closed stderr must not fail the turn or the compaction. */ }
 }
 
-function cloneOpaqueWindow(window: readonly unknown[]): unknown[] {
-	return window.map((item) => structuredClone(item));
+/** A warning: never silent (see notifyLoud). */
+function notifyWarning(ctx: ExtensionContext, message: string): void {
+	notifyLoud(ctx, message);
+}
+
+/** What each decline means for the checkpoint, in its fixed notice. */
+const DECLINE_NOTICES: Partial<Record<string, string>> = {
+	"protected-message-too-large": "the newest instruction cannot be kept whole beside the checkpoint",
+	"text-summary-unavailable": "without a readable summary the checkpoint would keep earlier decisions only in the provider's opaque item",
+	"summary-not-kept": "the earlier summary does not fit beside the newest instruction, and no new summary replaces it",
+};
+
+/** A Fabric inbound instruction (follow-up or steer to an agent), by its source: Pi's custom message type. */
+function isFabricInstruction(message: AgentMessage): boolean {
+	const { role, customType } = message as { role?: string; customType?: unknown };
+	return role === "custom" && typeof customType === "string" && FABRIC_INSTRUCTION_TYPES.includes(customType);
 }
 
 const CREDENTIAL_GUARD_UNAVAILABLE = "credential-guard-unavailable";
@@ -306,13 +343,17 @@ function logCredentialGuardUnavailable(
 	notifyWarning(ctx, `no masking hook answered ${MASK_MESSAGES_EVENT}; nothing was sent, ${instead}`);
 }
 
-type MaskableEntry = { type: string; message?: unknown; content?: unknown; summary?: unknown };
+type MaskableEntry = { type: string; message?: unknown; content?: unknown; summary?: unknown; replacement?: { content?: unknown } | null };
 
 /** The model-visible text of an entry as a message, or undefined when the entry carries none. */
 function entryAsMessage(entry: SessionEntry): AgentMessage | undefined {
 	const e = entry as unknown as MaskableEntry;
 	if (e.type === "message" && e.message) return e.message as AgentMessage;
 	if (e.type === "custom_message") return { role: "custom", content: e.content } as unknown as AgentMessage;
+	// A replacement is model-visible text too: Pi's projection puts it in place of its target.
+	if (e.type === "context_edit" && e.replacement && e.replacement.content !== undefined) {
+		return { role: "custom", content: e.replacement.content } as unknown as AgentMessage;
+	}
 	if ((e.type === "compaction" || e.type === "branch_summary") && typeof e.summary === "string") {
 		return { role: e.type === "compaction" ? "compactionSummary" : "branchSummary", summary: e.summary } as unknown as AgentMessage;
 	}
@@ -320,10 +361,23 @@ function entryAsMessage(entry: SessionEntry): AgentMessage | undefined {
 }
 
 /**
- * Clones of the entries with every message, custom message and summary replaced by the
+ * Clones of the entries with every message, custom message, edit replacement and summary replaced by the
  * masking hook's answer, in one request. Ids, order and other fields are kept, so replay
  * checks see the same branch. Undefined when the hook did not answer.
  */
+/** Masks a tool output as Pi shows it (pruned or spilled text), through the masking hook; undefined: not masked. */
+function toolOutputMasker(mask: MessageMasker): (item: Record<string, unknown>) => Record<string, unknown> | undefined {
+	return (item) => {
+		if (typeof item.output !== "string") return undefined;
+		const [masked] = mask([{
+			role: "toolResult", toolCallId: String(item.call_id), toolName: "", isError: false, timestamp: 0,
+			content: [{ type: "text", text: item.output }],
+		} as AgentMessage]) ?? [];
+		const text = (masked as { content?: Array<{ text?: unknown }> } | undefined)?.content?.[0]?.text;
+		return typeof text === "string" ? { ...item, output: text } : undefined;
+	};
+}
+
 function maskBranchEntries(mask: MessageMasker, entries: readonly SessionEntry[]): SessionEntry[] | undefined {
 	const positions: number[] = [];
 	const messages: AgentMessage[] = [];
@@ -344,7 +398,9 @@ function maskBranchEntries(mask: MessageMasker, entries: readonly SessionEntry[]
 			? { ...entry, message: next }
 			: entry.type === "custom_message"
 				? { ...entry, content: next.content }
-				: { ...entry, summary: next.summary }) as unknown as SessionEntry;
+				: entry.type === "context_edit"
+					? { ...entry, replacement: { ...entry.replacement, content: next.content } }
+					: { ...entry, summary: next.summary }) as unknown as SessionEntry;
 	});
 	return out;
 }
@@ -418,8 +474,11 @@ async function runResponsesV1Compact(
 			return { outcome: "unguarded" };
 		}
 		requestSource = "latest-native-replay";
+		// The previous window as the session now shows it; an edit that cannot be applied to it: no request.
+		const corrected = correctCompactedWindow({ model: runtime.currentModel, branchEntries, compactionEntry: latestNativeCompaction.entry, mask });
+		if (!corrected.ok) return { outcome: "failed" };
 		const input: ResponsesInputItem[] = [
-			...(cloneOpaqueWindow(latestNativeCompaction.entry.details.compactedWindow) as ResponsesInputItem[]),
+			...(corrected.window as ResponsesInputItem[]),
 			...serializeLiveTailToResponsesInput({
 				model: runtime.currentModel,
 				entries: liveTailEntries,
@@ -576,6 +635,12 @@ async function runResponsesV2Compact(
 	state: RuntimeState,
 	branchEntries: readonly SessionEntry[] = ctx.sessionManager.getBranch(),
 	inline?: { history: unknown[]; frame: number; limit: number },
+	/**
+	 * Also write Pi's own text summary of the compacted range, beside the opaque item. `claimed`: this extension
+	 * owns the attempt and no local fallback is authorized, so the summary is written only once the native item
+	 * has arrived, and only by the current model on the native route, never by a configured compaction model.
+	 */
+	textSummary?: { thinkingLevel?: ThinkingLevel; claimed?: boolean },
 ): Promise<ResponsesCompactOutcome> {
 	let starts = new Map<number, Message>();
 	// Rebuild history as this session's live requests show it (grammar-tool calls, stopped replies), so an
@@ -595,9 +660,8 @@ async function runResponsesV2Compact(
 		return { outcome: "blocked" };
 	}
 
-	// Every rebuild reads masked clones only, asked for once. An inline compaction sends Pi's
-	// own request history (already the model's view), so there the rebuild is only compared
-	// with it and the raw transcript may stand in when no masking hook answers.
+	// Every rebuild that is sent is built from masked clones, asked for once, inline included: the raw transcript
+	// is only ever compared with Pi's request, never sent. No answer: nothing is sent.
 	const rebuildsFromSummary = !latestNativeCompaction.ok && (
 		latestNativeCompaction.reason === "no-compaction" ||
 		latestNativeCompaction.reason === "affinity-retired" ||
@@ -605,15 +669,25 @@ async function runResponsesV2Compact(
 		(latestNativeCompaction.reason === "latest-compaction-not-native" && config.allowCompactionContinuityBreak)
 	);
 	const mask = maskerFor(state, ctx);
+	const maskOutput = toolOutputMasker(mask);
 	let maskedBranch: readonly SessionEntry[] | undefined;
 	let maskedMessages: AgentMessage[] | undefined;
+	// The messages the masked ones were made from, as Pi projected them: what the text summary reads, masked again.
+	let projectedMessages: AgentMessage[] | undefined;
+	// Whether the masking hook answered: the text summary reads masked clones only, never a raw stand-in.
+	let maskAnswered = false;
 	if (latestNativeCompaction.ok) {
-		maskedBranch = maskBranchEntries(mask, branchEntries) ?? (inline ? branchEntries : undefined);
+		const masked = maskBranchEntries(mask, branchEntries);
+		maskAnswered = !!masked;
+		maskedBranch = masked;
 	} else if (rebuildsFromSummary) {
 		const messages = latestNativeCompaction.reason === "affinity-retired"
 			? buildAffinityRetiredSessionMessages(branchEntries, runtime.currentModel)
 			: buildSessionMessages(ctx);
-		maskedMessages = mask(messages) ?? (inline ? messages : undefined);
+		projectedMessages = messages;
+		const masked = mask(messages);
+		maskAnswered = !!masked;
+		maskedMessages = masked;
 	}
 	if ((latestNativeCompaction.ok && !maskedBranch) || (rebuildsFromSummary && !maskedMessages)) {
 		logCredentialGuardUnavailable(ctx, config, runtime);
@@ -622,40 +696,111 @@ async function runResponsesV2Compact(
 
 	let requestSource: "session-context" | "non-native-session-context" | "latest-native-replay";
 	let request: NativeCompactionRequestBody;
+	// Input positions of generated summary items, by source (never by their text or position): the previous
+	// checkpoint's recorded summary position, or wherever Pi's projected summary message was serialized (after a
+	// system snapshot, Pi projects [system, compactionSummary, ...kept]).
+	let summaryItems = new Set<number>();
+	// Input positions of the messages the person wrote, by source: Pi's message before conversion, or the previous
+	// checkpoint's record. Pi shows extension messages, bash output and branch summaries as user items too.
+	let people = new Set<number>();
+	// Input positions of Fabric's inbound instructions (follow-ups and steers to an agent), by source.
+	let fabricItems = new Set<number>();
+	const sourced = (sources: ReadonlyMap<number, AgentMessage>, offset = 0) => {
+		for (const [at, source] of sources) {
+			if (source.role === "user") people.add(offset + at);
+			else if (source.role === "compactionSummary") summaryItems.add(offset + at);
+			else if (isFabricInstruction(source)) fabricItems.add(offset + at);
+		}
+	};
+	// The session entry each input position was serialized from, where known: the window records it, so a later
+	// context_edit applies to what it retained.
+	let entryIds: (string | undefined)[] = [];
+	const entriesAt = (length: number, sources: ReadonlyMap<number, AgentMessage>, entryOf: ReadonlyMap<AgentMessage, string>, offset = 0) => {
+		let current: string | undefined;
+		for (let at = 0; at < length; at++) {
+			if (starts.has(offset + at)) {
+				const source = sources.get(at);
+				current = source ? entryOf.get(source) : undefined;
+			}
+			entryIds[offset + at] = current;
+		}
+	};
 	// One projection for every rebuild: grammar-tool calls and stopped replies as this session's requests show them.
-	const build = (stoppedReplies: boolean): NativeCompactionRequestBody | undefined => {
+	// `raw`: built from the session's own messages, for comparison with Pi's request only; never sent.
+	const build = (stoppedReplies: boolean, raw = false): NativeCompactionRequestBody | undefined => {
 		starts = new Map<number, Message>();
-		if (latestNativeCompaction.ok && maskedBranch) {
+		summaryItems = new Set<number>();
+		people = new Set<number>();
+		fabricItems = new Set<number>();
+		entryIds = [];
+		const sources = new Map<number, AgentMessage>();
+		const fromBranch = raw ? branchEntries : maskedBranch;
+		const fromMessages = raw ? projectedMessages : maskedMessages;
+		if (latestNativeCompaction.ok && fromBranch) {
 			requestSource = "latest-native-replay";
 			const { entry } = latestNativeCompaction;
 			// The live tail from the same whole-history projection replay verifies, numbered as Pi numbers it.
 			// Pi keeps section updates in place only when the model takes mid-conversation system messages
 			// (pi-ai openai-responses getCompat); otherwise it folds them into the leading prompt.
 			const compat = runtime.currentModel.compat as OpenAIResponsesCompat | undefined;
+			const tailEntries = new Map<AgentMessage, string>();
 			const tail = serializeNativeReplayTail({
-				model: runtime.currentModel, branchEntries: maskedBranch, compactionEntry: entry, grammarTools, stoppedReplies,
+				model: runtime.currentModel, branchEntries: fromBranch, compactionEntry: entry, grammarTools, stoppedReplies,
 				sectionUpdates: !!inline && compat?.supportsMidConvoSystemMessages === true, messageStarts: starts,
+				messageSources: sources, messageEntries: tailEntries,
 			});
 			// The checkpoint's boundary or first kept entry is gone: never send an unverifiable inline history.
 			if (!tail) {
 				if (inline) throw new InputBoundary();
 				return undefined;
 			}
-			const previous = cloneOpaqueWindow(entry.details.compactedWindow) as ResponsesInputItem[];
+			// The previous window as the session now shows it: edits made since its checkpoint applied. One that
+			// cannot be applied leaves no verifiable history to compact.
+			const corrected = correctCompactedWindow({ model: runtime.currentModel, branchEntries, compactionEntry: entry, ...(raw ? {} : { mask }) });
+			if (!corrected.ok) {
+				if (inline) throw new InputBoundary();
+				return undefined;
+			}
+			const previous = corrected.window as ResponsesInputItem[];
+			const moved = (positions: readonly number[] | undefined) =>
+				(positions ?? []).map(corrected.index).filter((index): index is number => index !== undefined);
 			starts = new Map([...starts].map(([i, message]) => [previous.length + i, message]));
+			for (const at of moved(entry.details.textSummaryIndex === undefined ? [] : [entry.details.textSummaryIndex])) summaryItems.add(at);
+			// The previous window's person messages as it recorded them; an older entry without the record: its user
+			// items, as that window's selection treated them.
+			const recorded = entry.details.personIndexes;
+			if (recorded) for (const index of moved(recorded)) people.add(index);
+			else previous.forEach((item, index) => { if ((item as { role?: unknown }).role === "user" && !summaryItems.has(index)) people.add(index); });
+			for (const index of moved(entry.details.instructionIndexes)) fabricItems.add(index);
+			(entry.details.entryIds ?? []).forEach((id, at) => {
+				const index = corrected.index(at);
+				if (index !== undefined) entryIds[index] = id ?? undefined;
+			});
+			entriesAt(tail.length, sources, tailEntries, previous.length);
+			sourced(sources, previous.length);
 			return { model: runtime.currentModel.id, input: [...previous, ...tail], instructions };
 		}
-		if (!latestNativeCompaction.ok && rebuildsFromSummary && maskedMessages) {
+		if (!latestNativeCompaction.ok && rebuildsFromSummary && fromMessages) {
 			requestSource =
 				latestNativeCompaction.reason === "no-compaction" ? "session-context" : "non-native-session-context";
-			return serializeMessagesToCompactRequest({
+			const retired = latestNativeCompaction.reason === "affinity-retired";
+			const projectedFrom = retired ? buildAffinityRetiredBranch(branchEntries, runtime.currentModel) : branchEntries;
+			// The masked clones are aligned with the projection they were made from.
+			const ids = projectedFrom && projectedMessages && projectionEntryIds(projectedFrom, projectedMessages);
+			const entryOf = new Map<AgentMessage, string>();
+			ids?.forEach((id, index) => { const message = fromMessages[index]; if (id && message) entryOf.set(message, id); });
+			const body = serializeMessagesToCompactRequest({
 				model: runtime.currentModel,
-				messages: maskedMessages,
+				messages: fromMessages,
 				instructions,
 				messageStarts: starts,
+				messageSources: sources,
 				grammarTools,
 				stoppedReplies,
 			});
+			entriesAt(body.input.length, sources, entryOf);
+			sourced(sources);
+			return body;
 		}
 		return undefined;
 	};
@@ -687,15 +832,26 @@ async function runResponsesV2Compact(
 	}
 
 	if (inline) {
-		// Never replace history we cannot reconcile with the host. Keep the
-		// provider's actual projected outputs, including any retained spill paths.
+		// Never replace history we cannot reconcile with the host. Pi's request is compared with the rebuild (masked,
+		// or the session's own messages when the host shows them unmasked), but what is sent is the masked rebuild,
+		// aligned with it; a tool output Pi shows differently (pruned or spilled) is masked as Pi shows it.
 		// A session not yet known to show stopped replies may still do so: try the other projection too.
-		if (!alignPrunedInput(inline.history, request.input)) {
-			const other = build(!projection.stoppedReplies);
-			if (!other || !alignPrunedInput(inline.history, other.input)) throw new InputBoundary();
-			request = { ...other, ...(extras ?? {}) };
+		let sent: unknown[] | undefined;
+		for (const stopped of [projection.stoppedReplies, !projection.stoppedReplies]) {
+			for (const raw of [false, true]) {
+				const expected = build(stopped, raw);
+				const indices = expected && alignPrunedInput(inline.history, expected.input);
+				if (!indices) continue;
+				const masked = build(stopped);
+				sent = masked && sendableItems(inline.history, indices, expected.input, masked.input, maskOutput);
+				if (!sent) throw new InputBoundary();
+				request = { ...masked!, ...(extras ?? {}) };
+				break;
+			}
+			if (sent) break;
 		}
-		request.input = inline.history as ResponsesInputItem[];
+		if (!sent) throw new InputBoundary();
+		request.input = sent as ResponsesInputItem[];
 	}
 	const limit = inline?.limit ?? routeInputLimit(ctx, runtime, event.preparation.settings?.reserveTokens);
 	// A following prompt may trigger threshold compaction before its
@@ -717,22 +873,75 @@ async function runResponsesV2Compact(
 			break;
 		}
 	}
-	const fitted = await compactFittingPrefix({
-		ctx, model: runtime.currentModel, request, starts, limit,
-		maxItemTokens: config.retainedMessageMaxItemTokens,
-		tokensBefore: event.preparation.tokensBefore,
-		forcePrefix: !!inline || recovery,
-		replayFrame: inline?.frame,
-		execute: (prefix, split) => {
+	// Pi's own text summary: the provider's opaque item need not carry every fact of the compacted range. It is
+	// placed in the window once both arrive. Unclaimed, it is requested beside the native one so it adds no wait
+	// of its own. Claimed, it waits for the native item, so a refused attempt never sends the history again, and
+	// it goes to the current model only: a configured compaction model is a fallback this attempt may not use.
+	const summaryAbort = new AbortController();
+	const stopSummary = () => summaryAbort.abort();
+	event.signal.addEventListener("abort", stopSummary, { once: true });
+	// The summary reads the effective messages: everything Pi shows (what it would summarize and what it would
+	// keep), its previous summary included, as Pi's projection gives them, every edit and replacement applied. The
+	// generator masks them as finally projected, in one request, before anything is sent, and declines when the
+	// hook does not answer; a replacement is never masked as the entry it replaced. Without a masking answer for the
+	// native request (an inline checkpoint may send Pi's own request history instead) there is no summary. A latest
+	// checkpoint without a readable summary is rebuilt from the branch since the last readable one; an
+	// affinity-retired checkpoint's transcript already is the whole history.
+	const summaryMessages = maskAnswered
+		? latestNativeCompaction.ok ? collectLiveTailMessages(branchEntries) : projectedMessages
+		: undefined;
+	const previousSummary = (summaryMessages?.find((message) => message.role === "compactionSummary") as { summary?: string } | undefined)?.summary;
+	const retired = !latestNativeCompaction.ok && latestNativeCompaction.reason === "affinity-retired";
+	const requestSummary = () => !textSummary || !dependencies.generateCheckpointSummary ? undefined
+		: !summaryMessages ? Promise.resolve<TextSummaryOutcome>({ ok: false, reason: CREDENTIAL_GUARD_UNAVAILABLE })
+		: dependencies.generateCheckpointSummary({
+			ctx, event, signal: summaryAbort.signal,
+			config: textSummary.claimed ? { ...config, compactionModel: undefined } : config, branchEntries,
+			thinkingLevel: textSummary.thinkingLevel, sessionId: getSessionId(ctx),
+			inline: { messages: summaryMessages, previousSummary },
+			...(retired ? {} : { history: branchEntries }),
+			mask: (messages) => mask(messages),
+		}).then((summary): TextSummaryOutcome => {
+			const { summary: text, ...record } = summary as { summary?: string };
 			writeDebugArtifact("compaction-event", {
-				event: "responses-input-budget", inputLimit: limit, model: runtime.model, action: split ? "prefix" : "full",
+				event: "session_before_compact.v2-text-summary", ...record, ...(text !== undefined ? { chars: text.length } : {}),
 			}, config, ctx);
-			return dependencies.executeV2Compaction({
-				runtime, request: prefix, signal: event.signal, settings: config, context: ctx,
-				...(split ? { maxRetries: 0 } : {}),
-			});
-		},
-	});
+			if (!summary.ok) return { ok: false, reason: summary.reason };
+			const item = summary.summary ? checkpointSummaryItem(runtime.currentModel, summary.summary, event.preparation.tokensBefore) : undefined;
+			return item ? { ok: true, item, chars: summary.summary.length, summary: summary.summary } : { ok: false, reason: "unserializable" };
+		}).catch((): TextSummaryOutcome => ({ ok: false, reason: summaryAbort.signal.aborted ? "aborted" : "compact-failed" }));
+	const early = textSummary?.claimed ? undefined : requestSummary();
+	const pendingSummary = textSummary && dependencies.generateCheckpointSummary
+		? () => early ?? requestSummary()!
+		: undefined;
+	let fitted: Awaited<ReturnType<typeof compactFittingPrefix>>;
+	try {
+		fitted = await compactFittingPrefix({
+			ctx, model: runtime.currentModel, request, starts, limit,
+			maxItemTokens: config.retainedMessageMaxItemTokens,
+			tokensBefore: event.preparation.tokensBefore,
+			forcePrefix: !!inline || recovery,
+			replayFrame: inline?.frame,
+			textSummary: pendingSummary,
+			summaryItems,
+			people,
+			instructions: fabricItems,
+			entryIds,
+			execute: (prefix, split) => {
+				writeDebugArtifact("compaction-event", {
+					event: "responses-input-budget", inputLimit: limit, model: runtime.model, action: split ? "prefix" : "full",
+				}, config, ctx);
+				return dependencies.executeV2Compaction({
+					runtime, request: prefix, signal: event.signal, settings: config, context: ctx,
+					...(split ? { maxRetries: 0 } : {}),
+				});
+			},
+		});
+	} finally {
+		// Without a native item the summary has no place here; a fallback writes its own.
+		event.signal.removeEventListener("abort", stopSummary);
+		summaryAbort.abort();
+	}
 	if (!fitted.ok) {
 		const v2Result = fitted.failure;
 		writeDebugArtifact(
@@ -740,14 +949,24 @@ async function runResponsesV2Compact(
 			{
 				event: "session_before_compact.v2-compact-failure",
 				reason: v2Result.reason,
+				summaryReason: v2Result.summaryReason,
 				status: v2Result.status,
 				errorMessage: v2Result.errorMessage,
 			},
 			config,
 			ctx,
 		);
-		return v2Result.reason === "aborted" ? { outcome: "aborted" } : { outcome: "failed" };
+		if (v2Result.reason === "aborted" || event.signal.aborted) return { outcome: "aborted" };
+		const declined = DECLINE_NOTICES[v2Result.reason];
+		if (declined) {
+			const reason = v2Result.reason === "text-summary-unavailable" ? `text summary: ${v2Result.summaryReason ?? "unknown"}` : v2Result.reason;
+			notifyLoud(ctx, `native compaction declined (${reason}): ${declined}; no checkpoint was written`);
+			return { outcome: "declined", reason };
+		}
+		return { outcome: "failed" };
 	}
+	// Stopped while the summary was written: cancel, as for a stopped native request.
+	if (event.signal.aborted) return { outcome: "aborted" };
 
 	const { result: v2Result, window: compactedWindow } = fitted;
 
@@ -785,11 +1004,22 @@ async function runResponsesV2Compact(
 	}
 
 	if (fitted.spills.length && !inline) details.spills = fitted.spills;
+	// Content-free record of the text summary: its size and position. A checkpoint without one is declined above.
+	if (fitted.textSummary?.ok) {
+		details.textSummary = true;
+		details.textSummaryChars = fitted.textSummary.chars;
+	}
+	// The generated summary's position: this checkpoint's own, or an earlier one a native-only window still carries.
+	if (fitted.summaryIndex !== undefined) details.textSummaryIndex = fitted.summaryIndex;
+	if (fitted.personIndexes) details.personIndexes = fitted.personIndexes;
+	if (fitted.instructionIndexes) details.instructionIndexes = fitted.instructionIndexes;
+	if (fitted.entryIds?.some((id) => id !== null)) details.entryIds = fitted.entryIds;
 
-	// V2 blob is encrypted; no summary text can be extracted.
+	// The V2 item is encrypted; the entry's summary is Pi's text summary kept beside it, else the placeholder.
 	const compaction = createNativeCompactionResult({
 		firstKeptEntryId: event.preparation.firstKeptEntryId,
 		tokensBefore: event.preparation.tokensBefore,
+		summary: fitted.textSummary?.ok ? fitted.textSummary.summary : undefined,
 		details,
 	});
 
@@ -807,6 +1037,9 @@ async function runResponsesV2Compact(
 			compactResponseId: v2Result.responseId,
 			retainedMessageCount: fitted.retained,
 			compactedItems: compactedWindow.length,
+			textSummary: details.textSummary,
+			textSummaryChars: details.textSummaryChars,
+			textSummaryReason: details.textSummaryReason,
 			usage: v2Result.usage,
 			firstKeptEntryId: event.preparation.firstKeptEntryId,
 		},
@@ -1212,6 +1445,17 @@ async function handleSessionBeforeCompact(
 	claimed: boolean,
 ) {
 	if (!config.enabled) return undefined;
+	// /compact guidance is the person's text and goes into every compaction request: only its masked clone is sent.
+	const guidance = event.customInstructions?.trim();
+	if (guidance) {
+		const [masked] = maskerFor(state, ctx)([{ role: "user", content: [{ type: "text", text: guidance }], timestamp: 0 } as AgentMessage]) ?? [];
+		const text = (masked as { content?: Array<{ text?: unknown }> } | undefined)?.content?.[0]?.text;
+		if (typeof text !== "string") {
+			logCredentialGuardUnavailable(ctx, config, undefined, "nothing was compacted");
+			return { cancel: true };
+		}
+		event = { ...event, customInstructions: text };
+	}
 
 	writeDebugArtifact(
 		"compaction-event",
@@ -1243,9 +1487,7 @@ async function handleSessionBeforeCompact(
 		if (anthropicOutcome.outcome === "aborted" || anthropicOutcome.outcome === "blocked") {
 			return { cancel: true };
 		}
-		if (anthropicOutcome.outcome === "unguarded") {
-			return undefined;
-		}
+		// unguarded: no masking answer; the masked fallback below cannot run either, and declines.
 		// failed: fall through; the Responses branch declines and the fallback runs.
 	}
 
@@ -1258,7 +1500,8 @@ async function handleSessionBeforeCompact(
 		let responsesOutcome: ResponsesCompactOutcome;
 
 		if (config.compactionVersion === "v2") {
-			responsesOutcome = await runResponsesV2Compact(event, ctx, config, resolution.runtime, dependencies, state);
+			responsesOutcome = await runResponsesV2Compact(event, ctx, config, resolution.runtime, dependencies, state,
+				undefined, undefined, { thinkingLevel: state.getThinkingLevel?.(), claimed });
 		} else {
 			responsesOutcome = await runResponsesV1Compact(event, ctx, config, resolution.runtime, dependencies, state);
 		}
@@ -1269,14 +1512,18 @@ async function handleSessionBeforeCompact(
 		if (responsesOutcome.outcome === "aborted") {
 			return { cancel: true };
 		}
-		if (responsesOutcome.outcome === "unguarded") {
-			return undefined;
-		}
 		if (responsesOutcome.outcome === "blocked") {
 			logAffinityRecovery(ctx, config, AFFINITY_COMPACT_BLOCKED, "error");
 			return { cancel: true };
 		}
-		// failed: fall through to the configured-model fallback below.
+		if (responsesOutcome.outcome === "declined") {
+			// Declined, never a native-only checkpoint. Where this attempt may not fall back (claimed, or an overflow
+			// retry Pi would resend), nothing is written and the input is refused; otherwise Pi's own compaction method
+			// writes its readable summary of the same history, from masked clones (below).
+			if (claimed || (event.reason === "overflow" && event.willRetry)) throw new InputBoundary();
+			notifyLoud(ctx, `native compaction declined (${responsesOutcome.reason}); using pi's own compaction on masked messages`);
+		}
+		// failed, unguarded or declined: the masked fallback below.
 	} else {
 		writeDebugArtifact(
 			"compaction-event",
@@ -1296,25 +1543,22 @@ async function handleSessionBeforeCompact(
 	if (claimed || (event.reason === "overflow" && event.willRetry && config.compactionVersion === "v2" &&
 		ctx.model && isSupportedApi(ctx.model.api) && config.responsesCompactApis.includes(ctx.model.api))) throw new InputBoundary();
 
-	// Branch 2: run pi's native compaction method with the configured model.
+	// Branch 2: Pi's own compaction method, on the configured model or else the current one, always from masked
+	// clones: Pi's default compaction would send the session's own messages, so it is never handed back to Pi.
 	const fallback = await dependencies.runNativeFallbackCompaction({
 		ctx,
 		event,
 		config,
 		sessionId: getSessionId(ctx),
 		maskPreparation: (preparation) => maskPreparation(maskerFor(state, ctx), preparation),
+		currentModel: { thinkingLevel: state.getThinkingLevel?.() },
 	});
 	if (!fallback.ok && fallback.reason === CREDENTIAL_GUARD_UNAVAILABLE) {
-		logCredentialGuardUnavailable(ctx, config);
-		return undefined;
+		logCredentialGuardUnavailable(ctx, config, undefined, "nothing was compacted");
+		return { cancel: true };
 	}
 	if (fallback.ok) {
-		if (ctx.hasUI) {
-			ctx.ui.notify(
-				`${EXTENSION_ID}: compacted with ${fallback.model.provider}/${fallback.model.id} (native method)`,
-				"info",
-			);
-		}
+		notifyLoud(ctx, `compacted with ${fallback.model.provider}/${fallback.model.id} (native method)`, "info");
 		writeDebugArtifact(
 			"compaction-event",
 			{
@@ -1344,16 +1588,12 @@ async function handleSessionBeforeCompact(
 		ctx,
 	);
 
-	// Intentional pi-default paths: no configured model, or it matches the current one.
-	if (fallback.reason !== "no-model-configured" && fallback.reason !== "same-as-current-model") {
-		notifyWarning(
-			ctx,
-			`compaction model "${fallback.modelSpec}" unusable (${fallback.reason}${fallback.errorMessage ? `: ${fallback.errorMessage}` : ""}); using pi's default compaction`,
-		);
-	}
-
-	// Branch 3: pi's default native compaction with the current model.
-	return undefined;
+	// Declined loudly: Pi's default compaction would send unmasked messages.
+	notifyWarning(
+		ctx,
+		`compaction declined: ${fallback.modelSpec ? `compaction model "${fallback.modelSpec}" ` : ""}unusable (${fallback.reason}${fallback.errorMessage ? `: ${fallback.errorMessage}` : ""}); nothing was compacted`,
+	);
+	return { cancel: true };
 }
 
 async function rewriteAnthropicRequest(
@@ -1509,7 +1749,8 @@ async function preflight(
 			preparation: { firstKeptEntryId: branch.at(-1)?.id, tokensBefore },
 			signal: ctx.signal ?? new AbortController().signal,
 		} as SessionBeforeCompactEvent;
-		const result = await runResponsesV2Compact(event, ctx, config, runtime, dependencies, state, branch, { history, frame, limit });
+		const result = await runResponsesV2Compact(event, ctx, config, runtime, dependencies, state, branch, { history, frame, limit },
+			{ thinkingLevel: state.getThinkingLevel?.() });
 		if (result.outcome !== "success" || !result.compaction.details) throw new InputBoundary();
 		const details = result.compaction.details;
 		const rewritten = withOutputReserve({
@@ -1517,6 +1758,7 @@ async function preflight(
 		}, runtime, limit);
 		if (estimateInput(rewritten) >= limit) throw new InputBoundary();
 		state.pendingInline = { ...details, keepResponse: true };
+		state.pendingInlineSummary = result.compaction.summary;
 		return rewritten;
 	} catch (error) {
 		refuseInput(ctx, error);
@@ -1614,13 +1856,18 @@ async function handleBeforeProviderRequest(
 		// A rebuild from the transcript is sent as is: build it from masked clones only.
 		const maskedEntries = maskBranchEntries(maskerFor(state, ctx), branchEntries);
 		if (!maskedEntries) logCredentialGuardUnavailable(ctx, config, runtime, "the request was blocked");
-		const safe = maskedEntries
+		let safe = maskedEntries
 			? buildAffinitySafePayload(runtime.currentModel, payload, maskedEntries,
 				maskedEntries.find((entry) => entry.id === latestNativeCompactionEntry.id) as NativeCompactionEntry)
 			: { ok: false as const };
+		// Pi's own request (a single readable summary) goes only as masked clones of the branch.
+		const plain = safe.ok && !safe.payload && maskedEntries
+			? maskedPiPayload({ model: runtime.currentModel, payload, branchEntries, maskedEntries, maskOutput: toolOutputMasker(maskerFor(state, ctx)) })
+			: undefined;
+		if (safe.ok && !safe.payload && !plain) safe = { ok: false };
 		// Fail closed: Pi's payload carries only placeholder summaries, so abort before
 		// the SDK sends anything; the empty input holds no truncated history either.
-		const safePayload = safe.ok ? safe.payload : { ...payload, input: [] };
+		const safePayload = safe.ok ? safe.payload ?? plain : { ...payload, input: [] };
 		writeDebugArtifact(
 			"provider-request",
 			{
@@ -1639,23 +1886,23 @@ async function handleBeforeProviderRequest(
 		return safePayload;
 	}
 
-	let rewrite = rewriteResponsesPayloadWithNativeReplay({
-		model: runtime.currentModel,
-		payload,
-		branchEntries,
-		compactionEntry: latestNativeCompactionEntry,
-	});
-	if (!rewrite.ok && rewrite.reason === "expected-pi-replay-mismatch") {
-		// A masking extension may have changed Pi's request. The projection is only compared
-		// with Pi's request, never sent, so compare it with masked clones of the branch too.
-		const maskedEntries = maskBranchEntries(maskerFor(state, ctx), branchEntries);
-		const masked = maskedEntries && rewriteResponsesPayloadWithNativeReplay({
-			model: runtime.currentModel,
-			payload,
-			branchEntries: maskedEntries,
-			compactionEntry: latestNativeCompactionEntry,
+	// What is sent is built from masked clones: the stored window (masked when it was written), an edited item masked
+	// again, and the live tail from masked clones of the branch, aligned with Pi's request. Pi's request is compared
+	// with the session's own projection, or with the masked one when the host already shows that.
+	const mask = maskerFor(state, ctx);
+	const maskedEntries = maskBranchEntries(mask, branchEntries);
+	const send = maskedEntries && { entries: maskedEntries, maskOutput: toolOutputMasker(mask) };
+	let rewrite: ReturnType<typeof rewriteResponsesPayloadWithNativeReplay> = { ok: false, reason: "unmasked-history" };
+	if (send) {
+		rewrite = rewriteResponsesPayloadWithNativeReplay({
+			model: runtime.currentModel, payload, branchEntries, compactionEntry: latestNativeCompactionEntry, mask, send,
 		});
-		if (masked?.ok) rewrite = masked;
+		if (!rewrite.ok && rewrite.reason === "expected-pi-replay-mismatch") {
+			const masked = rewriteResponsesPayloadWithNativeReplay({
+				model: runtime.currentModel, payload, branchEntries: maskedEntries, compactionEntry: latestNativeCompactionEntry, mask, send,
+			});
+			if (masked.ok) rewrite = masked;
+		}
 	}
 	if (!rewrite.ok) {
 		writeDebugArtifact(
@@ -1674,19 +1921,21 @@ async function handleBeforeProviderRequest(
 			config,
 			ctx,
 		);
-		// Returning undefined sends Pi's original request. A matching opaque
-		// checkpoint has only a placeholder there, not a usable fallback summary.
-		if (!hasPlainSummary(latestNativeCompactionEntry)) {
-			ctx.abort();
-			notifyWarning(
-				ctx,
-				`Request blocked: cannot replay compacted history (${rewrite.reason}). Nothing was sent to the model. ` +
-				"Your message is saved in this session. Resending it can repeat the instruction after recovery. " +
-				"Restore access to the history (check the resource path or configuration), then continue with a new message instead of retyping this one.",
-			);
-			return { ...payload, input: [] };
-		}
-		return undefined;
+		// Pi's own request carries the readable summary, so it can go instead, but only as masked clones; a
+		// matching opaque checkpoint has only a placeholder there, not a usable fallback summary.
+		const plain = send && hasPlainSummary(latestNativeCompactionEntry)
+			? maskedPiPayload({ model: runtime.currentModel, payload, branchEntries, maskedEntries: send.entries, maskOutput: send.maskOutput })
+			: undefined;
+		if (plain) return plain;
+		if (!send) logCredentialGuardUnavailable(ctx, config, runtime, "the request was blocked");
+		ctx.abort();
+		notifyWarning(
+			ctx,
+			`Request blocked: cannot replay compacted history (${rewrite.reason}). Nothing was sent to the model. ` +
+			"Your message is saved in this session. Resending it can repeat the instruction after recovery. " +
+			"Restore access to the history (check the resource path or configuration), then continue with a new message instead of retyping this one.",
+		);
+		return { ...payload, input: [] };
 	}
 
 	state.pendingResponsesReplay = latestNativeCompactionEntry.id;
@@ -1737,9 +1986,7 @@ function logAffinityRecovery(
 	level: "warning" | "error" = "warning",
 ): void {
 	writeDebugArtifact("compaction-event", { event: "compaction-affinity-recovery", outcome }, config, ctx);
-	if (ctx.hasUI) {
-		ctx.ui.notify(`${EXTENSION_ID}: compaction-affinity-recovery: ${outcome}`, level);
-	}
+	notifyLoud(ctx, `compaction-affinity-recovery: ${outcome}`, level);
 }
 
 /**
@@ -1766,9 +2013,14 @@ async function recompactAfterAffinityMiss(
 		branchEntries,
 		signal: ctx.signal ?? new AbortController().signal,
 	} as unknown as SessionBeforeCompactEvent;
-	const run = config.compactionVersion === "v2" ? runResponsesV2Compact : runResponsesV1Compact;
-	const outcome = await run(event, ctx, config, resolution.runtime, dependencies, state, branchEntries);
-	return outcome.outcome === "success" ? outcome.compaction : undefined;
+	// V2 writes its text summary as any other checkpoint does, from the masked recovered transcript, and reports a
+	// native-only result the same way.
+	const outcome = config.compactionVersion === "v2"
+		? await runResponsesV2Compact(event, ctx, config, resolution.runtime, dependencies, state, branchEntries, undefined,
+			{ thinkingLevel: state.getThinkingLevel?.() })
+		: await runResponsesV1Compact(event, ctx, config, resolution.runtime, dependencies, state, branchEntries);
+	if (outcome.outcome !== "success") return undefined;
+	return outcome.compaction;
 }
 
 /**
@@ -2059,6 +2311,7 @@ export function registerExtensionRuntime(
 	pi.on("before_agent_start", () => {
 		state.measuring = false;
 		state.pendingInline = undefined;
+		state.pendingInlineSummary = undefined;
 		state.affinityRecoveryUsed = false;
 		return undefined;
 	});
@@ -2073,10 +2326,12 @@ export function registerExtensionRuntime(
 			return undefined;
 		}
 		const inline = state.pendingInline;
+		const inlineSummary = state.pendingInlineSummary;
 		state.pendingInline = undefined;
+		state.pendingInlineSummary = undefined;
 		if (inline && event.messageEntryId) {
 			return { entries: [{
-				type: "compaction", summary: NATIVE_COMPACTION_FALLBACK_SUMMARY,
+				type: "compaction", summary: inlineSummary || NATIVE_COMPACTION_FALLBACK_SUMMARY,
 				firstKeptEntryId: event.messageEntryId, details: inline,
 			}] };
 		}

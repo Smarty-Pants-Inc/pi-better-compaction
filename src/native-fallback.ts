@@ -4,6 +4,8 @@ import {
 	type ExtensionContext,
 	type SessionBeforeCompactEvent,
 } from "@earendil-works/pi-coding-agent";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import { normalizeBaseUrl } from "./runtime";
 import type { ExtensionConfig } from "./types";
 
 export type ParsedModelSpec = {
@@ -28,6 +30,8 @@ export type NativeFallbackResult =
 			result: CompactionResult;
 			model: { provider: string; id: string };
 			usage?: CompactionResult["usage"];
+			/** The current model wrote it, because no other model is configured (see `currentModel`). */
+			viaCurrentModel?: true;
 	  }
 	| {
 			ok: false;
@@ -40,7 +44,7 @@ export type NativeFallbackResult =
 export type NativeCompactFn = typeof compact;
 
 type ResolvedAuth =
-	| { ok: true; apiKey?: string; headers?: Record<string, string | null>; env?: Record<string, string> }
+	| { ok: true; apiKey?: string; headers?: Record<string, string | null>; baseUrl?: string; env?: Record<string, string> }
 	| { ok: false; error: string };
 
 /** Strip null-valued entries so downstream consumers receive a clean Record<string, string>. */
@@ -90,6 +94,9 @@ function toErrorMessage(error: unknown): string {
  * is configured (or it equals the current model), the caller should return undefined from
  * session_before_compact so pi runs the same native path itself, keeping its internal
  * streamFn/thinkingLevel wiring.
+ *
+ * `currentModel` is for Pi's text summary beside a native checkpoint: then the current
+ * model runs here too (at the session's thinking level) when no other model is configured.
  */
 export async function runNativeFallbackCompaction(args: {
 	ctx: ExtensionContext;
@@ -102,38 +109,51 @@ export async function runNativeFallbackCompaction(args: {
 	 * masking hook answered; the original preparation is then never sent.
 	 */
 	maskPreparation?: (preparation: SessionBeforeCompactEvent["preparation"]) => SessionBeforeCompactEvent["preparation"] | undefined;
+	currentModel?: { thinkingLevel?: ThinkingLevel };
 }): Promise<NativeFallbackResult> {
 	const { ctx, event, config } = args;
 	const compactFn = args.compactFn ?? compact;
 
 	const spec = config.compactionModel?.trim();
+	const current = args.currentModel && ctx.model ? ctx.model : undefined;
+	let model: NonNullable<ExtensionContext["model"]>;
+	let thinkingLevel = config.compactionThinkingLevel;
 	if (!spec) {
-		return { ok: false, reason: "no-model-configured" };
+		if (!current) return { ok: false, reason: "no-model-configured" };
+		model = current;
+	} else {
+		const parsed = parseModelSpec(spec);
+		if (!parsed) {
+			return { ok: false, reason: "invalid-model-spec", modelSpec: spec };
+		}
+		const found = ctx.modelRegistry.find(parsed.provider, parsed.modelId);
+		if (!found) {
+			return { ok: false, reason: "model-not-found", modelSpec: spec };
+		}
+		model = found;
+		if (ctx.model && ctx.model.provider === model.provider && ctx.model.id === model.id && !current) {
+			return { ok: false, reason: "same-as-current-model", modelSpec: spec };
+		}
 	}
-
-	const parsed = parseModelSpec(spec);
-	if (!parsed) {
-		return { ok: false, reason: "invalid-model-spec", modelSpec: spec };
-	}
-
-	const model = ctx.modelRegistry.find(parsed.provider, parsed.modelId);
-	if (!model) {
-		return { ok: false, reason: "model-not-found", modelSpec: spec };
-	}
-
-	if (ctx.model && ctx.model.provider === model.provider && ctx.model.id === model.id) {
-		return { ok: false, reason: "same-as-current-model", modelSpec: spec };
-	}
+	const viaCurrentModel = !!current && current.provider === model.provider && current.id === model.id;
+	// Like Pi's own summary, the current model summarizes at the session's thinking level.
+	if (viaCurrentModel && args.currentModel?.thinkingLevel) thinkingLevel = args.currentModel.thinkingLevel;
+	const modelSpec = spec ?? `${model.provider}/${model.id}`;
 
 	let auth: ResolvedAuth;
 	try {
 		auth = (await ctx.modelRegistry.getApiKeyAndHeaders(model)) as ResolvedAuth;
 	} catch (error) {
-		return { ok: false, reason: "auth-failed", modelSpec: spec, errorMessage: toErrorMessage(error) };
+		return { ok: false, reason: "auth-failed", modelSpec, errorMessage: toErrorMessage(error) };
 	}
 	if (!auth.ok) {
-		return { ok: false, reason: "auth-failed", modelSpec: spec, errorMessage: auth.error };
+		return { ok: false, reason: "auth-failed", modelSpec, errorMessage: auth.error };
 	}
+	// The credential can route the model to another deployment (Copilot Individual vs
+	// Enterprise). A summary beside a native checkpoint (`currentModel`) is written at the
+	// resolved endpoint, as the native request is; the plain fallback keeps its behaviour.
+	const authBaseUrl = args.currentModel ? normalizeBaseUrl(auth.baseUrl) : undefined;
+	if (authBaseUrl) model = { ...model, baseUrl: authBaseUrl };
 
 	let preparation = event.preparation;
 	if (args.maskPreparation) {
@@ -150,7 +170,7 @@ export async function runNativeFallbackCompaction(args: {
 			filterNullHeaders(auth.headers),
 			event.customInstructions,
 			event.signal,
-			config.compactionThinkingLevel,
+			thinkingLevel,
 			undefined, // streamFn
 			auth.env,
 			undefined, // retry (use pi defaults)
@@ -159,10 +179,10 @@ export async function runNativeFallbackCompaction(args: {
 		);
 
 		if (event.signal.aborted) {
-			return { ok: false, reason: "aborted", modelSpec: spec };
+			return { ok: false, reason: "aborted", modelSpec };
 		}
 		if (!result.summary || result.summary.trim().length === 0) {
-			return { ok: false, reason: "empty-summary", modelSpec: spec };
+			return { ok: false, reason: "empty-summary", modelSpec };
 		}
 
 		return {
@@ -170,11 +190,12 @@ export async function runNativeFallbackCompaction(args: {
 			result,
 			model: { provider: model.provider, id: model.id },
 			usage: result.usage,
+			...(viaCurrentModel ? { viaCurrentModel: true as const } : {}),
 		};
 	} catch (error) {
 		if (event.signal.aborted || isAbortError(error)) {
-			return { ok: false, reason: "aborted", modelSpec: spec };
+			return { ok: false, reason: "aborted", modelSpec };
 		}
-		return { ok: false, reason: "compact-failed", modelSpec: spec, errorMessage: toErrorMessage(error) };
+		return { ok: false, reason: "compact-failed", modelSpec, errorMessage: toErrorMessage(error) };
 	}
 }
