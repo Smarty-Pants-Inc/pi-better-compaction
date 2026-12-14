@@ -401,6 +401,30 @@ export function findEntriesStrictlyAfterCompactionBoundary(
 	return entries.slice(boundaryIndex + 1);
 }
 
+/**
+ * The message index Pi has reached when it serializes the first message after a native checkpoint's live
+ * start: the checkpoint summary, then (unless the checkpoint keeps its response) the kept messages before it.
+ * Unsigned replies in a separately serialized tail are numbered from here, as Pi numbers them.
+ */
+export function liveTailStartMessageIndex<TApi extends Api>(args: {
+	model: Model<TApi>;
+	branchEntries: readonly SessionEntry[];
+	compactionEntry: NativeCompactionEntry;
+	compactionIndex: number;
+	grammarTools?: GrammarTools;
+	stoppedReplies?: boolean;
+}): number {
+	const { compactionEntry: entry } = args;
+	const firstKept = args.branchEntries.findIndex((item) => item.id === entry.firstKeptEntryId);
+	const kept = entry.details.keepResponse || firstKept < 0 || firstKept > args.compactionIndex
+		? [] : collectLiveTailMessages(args.branchEntries.slice(firstKept, args.compactionIndex));
+	const out = { value: 0 };
+	serializeMessagesToResponsesInput(args.model, [createCompactionSummaryAgentMessage(entry), ...kept], {
+		grammarTools: args.grammarTools, stoppedReplies: args.stoppedReplies, messageIndexOut: out,
+	});
+	return out.value;
+}
+
 export function collectLiveTailMessages(entries: readonly SessionEntry[]): AgentMessage[] {
 	return projectReplayBranch(entries).messages;
 }
@@ -507,7 +531,7 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 
 	// Candidates, in order: stock; older Pi's readable foreign thinking items, which shift later ids and
 	// section offsets; and, when the history holds an aborted reply, each again as the Paperclip Pi driver
-	// shows stopped replies (smarty-dev#25654). A candidate is used only if it aligns exactly; one whose
+	// shows stopped replies. A candidate is used only if it aligns exactly; one whose
 	// preamble cannot be validated is skipped, not fatal, since a stopped reply shifts section offsets too.
 	const candidates = [[false, false], [true, false], ...(hasStoppedReplies(history) ? [[false, true], [true, true]] : [])];
 	let projection: ReturnType<typeof projectHistory>;

@@ -143,14 +143,20 @@ export type SerializeResponsesMessagesOptions = {
 	matchLegacyThinking?: boolean;
 	/**
 	 * Tools Pi sends as grammar (custom) tools in this request. Pi replays their calls and results as
-	 * custom_tool_call / custom_tool_call_output, not function calls (smarty-dev#25624).
+	 * custom_tool_call / custom_tool_call_output, not function calls.
 	 */
 	grammarTools?: GrammarTools;
 	/**
-	 * Show aborted replies as the Paperclip Pi driver's stopped-reply context hook does (smarty-dev#25654):
+	 * Show aborted replies as the Paperclip Pi driver's stopped-reply context hook does:
 	 * a session whose live requests carry them must be rebuilt the same way everywhere.
 	 */
 	stoppedReplies?: boolean;
+	/**
+	 * Pi numbers an unsigned assistant reply by its position in the whole projected history (msg_pi_N). A slice
+	 * serialized on its own starts at this message index, and reports the index it ends at, so its ids match.
+	 */
+	startMessageIndex?: number;
+	messageIndexOut?: { value: number };
 };
 
 /**
@@ -308,7 +314,7 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 		});
 	}
 
-	let messageIndex = 0;
+	let messageIndex = options.startMessageIndex ?? 0;
 	// A result takes its call's item type, so a call that could not be written as a custom call (no input
 	// to replay) is never paired with a custom output; a result whose call is outside this slice goes by name.
 	const callTypes = new Map<string, string>();
@@ -356,6 +362,7 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 	}
 
 	options.messageStarts?.delete(input.length); // A skipped final message emitted no items.
+	if (options.messageIndexOut) options.messageIndexOut.value = messageIndex;
 	return input;
 }
 

@@ -1524,7 +1524,7 @@ test.each(["pi:private-native-compaction:v1", "pi:native-overflow-eligible:v1"])
 	},
 );
 
-// smarty-dev#25435: a managed native attempt must not become an ordinary
+// tracker #25435: a managed native attempt must not become an ordinary
 // cancellation or hand off to the configured summary model on failure.
 test.each(["manual", "threshold"])("%s: managed failure is scoped to the invocation", async reason => {
 	const user = createUserEntry("u", "Keep this instruction");
@@ -1708,7 +1708,7 @@ test("an interrupted call and its serializer stub stay together in a fitting pre
 	expect(sent).toHaveLength(4);
 });
 
-// smarty-dev#25624 review (Astra on eac36828): a spilled grammar-tool output keeps its custom type and must
+// tracker #25624 review (on eac36828): a spilled grammar-tool output keeps its custom type and must
 // be restored at Pi's context admission exactly like a function output.
 test.each(["function_call_output", "custom_tool_call_output"])("pre-admission projects only the checkpoint's spilled tool result, leaving the source intact (%s)", async (outputType) => {
 	const { context } = await loadHookHarness();
@@ -1898,7 +1898,7 @@ test("Copilot persists resolved OAuth identity and replays compatible signed his
 	expect(JSON.stringify(nextRequest.input.at(-1))).toContain("Also retain this new tail");
 });
 
-// smarty-dev#25624: a Responses model with grammar tools (Pi's codemode) sends those calls as
+// tracker #25624: a Responses model with grammar tools (Pi's codemode) sends those calls as
 // custom_tool_call / custom_tool_call_output. A native checkpoint whose kept window holds such a
 // call must still replay; a mismatch aborts every later request of the session.
 // Pi 1.10 (the pinned 50c8fb1c) also replays every call with status "completed"; 0.87 omits it.
@@ -1947,7 +1947,7 @@ test.each([false, true])("native replay keeps a kept grammar-tool call (custom_t
 	expect(aborted).toBe(false);
 });
 
-// smarty-dev#25624 review (Astra on 4d5ed46f): under input pressure the V2 inline preflight rebuilds
+// tracker #25624 review (on 4d5ed46f): under input pressure the V2 inline preflight rebuilds
 // the live history for compaction. A live grammar-tool call must stay a custom call there too.
 test("input pressure: inline V2 compaction keeps a live grammar-tool call and does not abort", async () => {
 	const model = { ...defaultModel, contextWindow: 4000, maxTokens: 1000, compat: { supportsMidConvoSystemMessages: true } };
@@ -2022,7 +2022,7 @@ test("grammar-tool and namespaced calls serialize exactly as Pi's own Responses 
 	expect(strip(ours)).toEqual(strip(pi));
 });
 
-// smarty-dev#25654: Paperclip's Pi driver installs a context hook (paperclip-pi-driver
+// tracker #25654: Paperclip's Pi driver installs a context hook (paperclip-pi-driver
 // src/drivers/pi/environment.ts STOPPED_REPLY_EXTENSION) that shows every aborted reply to the
 // model as a "Stopped." assistant reply and drops its stopped-reply notes. A session poisoned by
 // the grammar-tool mismatch (or a Stop after a checkpoint) keeps such aborted replies; replay
@@ -2084,7 +2084,7 @@ test.each([false, true])("a session with aborted replies after a grammar-tool ch
 	expect(aborted_).toBe(true);
 });
 
-// smarty-dev#25654 review (Astra on 5b2e8c66): a Stop just before a persisted system-section update shifts
+// tracker #25654 review (on 5b2e8c66): a Stop just before a persisted system-section update shifts
 // the update's offset; the stopped projection must still be tried when the stock preamble cannot be validated.
 test("a Stop right before a moved skills section update still replays", async () => {
 	const { model, branch, window, update } = sectionUpdateReplay(NATIVE_COMPACTION_STRATEGY_V2);
@@ -2178,7 +2178,7 @@ test("pbc's stopped-reply projection equals the Paperclip driver's hook", () => 
 	expect(STOPPED_REPLY_TEXT).toBe("Stopped.");
 });
 
-// Review follow-up (Astra on eac36828): with only a tool declaration (no replayed input to identify the grammar
+// Review follow-up (on eac36828): with only a tool declaration (no replayed input to identify the grammar
 // property) a call with several properties stays a function call, and its result must be a function output too.
 test("a grammar-tool call that cannot be written as a custom call is never paired with a custom output", () => {
 	const model = { ...defaultModel };
@@ -2192,4 +2192,109 @@ test("a grammar-tool call that cannot be written as a custom call is never paire
 		toReplayMessage(createToolResultEntry("r2", "c2|ctc_c2", "codemode", "2")),
 	] as never, { grammarTools }) as Array<Record<string, unknown>>;
 	expect(single.map((item) => item.type)).toEqual(["custom_tool_call", "custom_tool_call_output"]);
+});
+
+// Review of 2cfaad06, blocker 1: Pi numbers an unsigned reply (a stopped reply) by its
+// position in the WHOLE projected history (msg_pi_N). Under input pressure after a checkpoint, the inline rebuild
+// of the live tail must use the same offsets, keeping exact id alignment.
+test("input pressure after a checkpoint with a stopped reply: the inline rebuild keeps Pi's message ids", async () => {
+	const model = { ...defaultModel, contextWindow: 4000, maxTokens: 1000, compat: { supportsMidConvoSystemMessages: true } };
+	const override = { inputLimit: 3000, reserveTokens: 1000 };
+	const settings = SettingsManager.inMemory({ compaction: { modelOverrides: { [`${model.provider}/${model.id}`]: override } } });
+	const create = spyOn(SettingsManager, "create").mockReturnValue(settings);
+	try {
+		const compactionItem = { type: "compaction", encrypted_content: "opaque-2" };
+		const { beforeProviderRequest, v2CompactCalls } = await loadHookHarness({ v2CompactResult: { ok: true, compactionItem } });
+		const window = [{ type: "compaction", encrypted_content: "current window" }];
+		const page = createUserEntry("page3", "PAGE 3 text.");
+		const call = createAssistantEntry("call", [createToolCallBlock("call_cm", "codemode", { code: "return 1;" }, "ctc_cm")], model, "toolUse");
+		const result = createToolResultEntry("result", "call_cm|ctc_cm", "codemode", "Completion report accepted.");
+		const checkpoint = {
+			...createCompactionEntry({ id: "checkpoint", firstKeptEntryId: page.id, compactedWindow: window }),
+			systemMessage: { role: "system", content: "", sections: { skills: "<skills>original</skills>" }, timestamp: 1 },
+		};
+		checkpoint.details!.strategy = NATIVE_COMPACTION_STRATEGY_V2;
+		const live = createAssistantEntry("live", [createToolCallBlock("call_live", "codemode", { code: "return 2;" }, "ctc_live")], model, "toolUse");
+		live.message!.usage = { input: 2899, output: 100, totalTokens: 2999 };
+		const branch = [
+			createUserEntry("page2", "PAGE 2 text."), createAssistantEntry("answer2", [createTextBlock("PAGE 2 RECEIVED", "final_answer")]),
+			page, call, result, checkpoint,
+			createAssistantEntry("stopped", [], model, "aborted"), createUserEntry("followup", "Reply with exactly: FOLLOWUP OK"),
+			live, createToolResultEntry("live_result", "call_live|ctc_live", "codemode", "Long result " + "x".repeat(2000)),
+		];
+		const codemode = { type: "custom", name: "codemode", description: "Run code", format: { type: "grammar", syntax: "lark", definition: "start: /.+/" } };
+		const projection = buildSessionContext(branch.map((entry, i) => ({ ...entry, parentId: branch[i - 1]?.id ?? null })) as never);
+		const input = convertResponsesMessages(model as never,
+			{ messages: convertToLlm(stoppedReplyProjection(projection.messages as never) as never) } as never,
+			new Set([model.provider]), { ...model.compat, grammarToolInputProperties: new Map([["codemode", "code"]]) } as never);
+		expect(JSON.stringify(input)).toContain("msg_pi_4");
+		let aborted = false;
+		const ctx = { ...createContext({ model, branchEntries: branch }), abort: () => { aborted = true; } };
+		const wire = await beforeProviderRequest({ payload: { model: model.id, input, tools: [codemode] } }, ctx) as { input: unknown[] };
+		expect(aborted).toBe(false);
+		expect(v2CompactCalls).toHaveLength(1);
+		expect(wire.input).toContainEqual(compactionItem);
+	} finally {
+		create.mockRestore();
+	}
+});
+
+// Review follow-up (on 2cfaad06): after a replay verified an interior section update (moved skills), input
+// pressure must keep that verification; a Stop before the update is the harder shape.
+test("input pressure after a replay with a moved skills update and a Stop compacts instead of aborting", async () => {
+	const base = sectionUpdateReplay(NATIVE_COMPACTION_STRATEGY_V2);
+	const model = { ...base.model, contextWindow: 4000, maxTokens: 1000 };
+	const { branch, update } = base;
+	const answer = branch.find((entry) => entry.id === "answer")!;
+	answer.message = { ...answer.message!, usage: { input: 2899, output: 100, totalTokens: 2999 } };
+	branch.splice(branch.indexOf(update), 0, createAssistantEntry("stopped", [], model, "aborted"));
+	branch[branch.length - 1] = createUserEntry("fresh", "Continue " + "x".repeat(2000));
+	const override = { inputLimit: 3000, reserveTokens: 1000 };
+	const settings = SettingsManager.inMemory({ compaction: { modelOverrides: { [`${model.provider}/${model.id}`]: override } } });
+	const create = spyOn(SettingsManager, "create").mockReturnValue(settings);
+	try {
+		const compactionItem = { type: "compaction", encrypted_content: "opaque-3" };
+		const { beforeProviderRequest, v2CompactCalls } = await loadHookHarness({ v2CompactResult: { ok: true, compactionItem } });
+		const projection = buildSessionContext(branch.map((entry, i) => ({ ...entry, parentId: branch[i - 1]?.id ?? null })) as never);
+		const input = convertResponsesMessages(model as never,
+			{ messages: convertToLlm(stoppedReplyProjection(projection.messages as never) as never) } as never,
+			new Set([model.provider]), model.compat as never);
+		let aborted = false;
+		const ctx = { ...createContext({ model, branchEntries: branch }), abort: () => { aborted = true; } };
+		const wire = await beforeProviderRequest({ payload: { model: model.id, input } }, ctx) as { input: unknown[] };
+		expect(aborted).toBe(false);
+		expect(v2CompactCalls).toHaveLength(1);
+		expect(wire.input).toContainEqual(compactionItem);
+	} finally {
+		create.mockRestore();
+	}
+});
+
+// Review follow-up (on 2cfaad06): Pi sends a stopped reply as an assistant item, so input sizing must count it
+// as a reply, or a large input before a Stop drops out of the measured delta and pressure goes unseen.
+test("input sizing counts a stopped reply, so a large input before a Stop still triggers compaction", async () => {
+	const model = { ...defaultModel, contextWindow: 4000, maxTokens: 1000 };
+	const override = { inputLimit: 3000, reserveTokens: 1000 };
+	const settings = SettingsManager.inMemory({ compaction: { modelOverrides: { [`${model.provider}/${model.id}`]: override } } });
+	const create = spyOn(SettingsManager, "create").mockReturnValue(settings);
+	try {
+		const compactionItem = { type: "compaction", encrypted_content: "opaque-4" };
+		const { beforeProviderRequest, v2CompactCalls } = await loadHookHarness({ v2CompactResult: { ok: true, compactionItem } });
+		const reply = createAssistantEntry("a", [createTextBlock("OK")], model);
+		reply.message!.usage = { input: 2400, output: 100, totalTokens: 2500 };
+		const branch = [
+			createUserEntry("seed", "seed"), reply, createUserEntry("big", "Read this: " + "y".repeat(5000)),
+			createAssistantEntry("stopped", [], model, "aborted"), createUserEntry("short", "Shorter, please."),
+		];
+		const input = convertResponsesMessages(model as never,
+			{ messages: convertToLlm(stoppedReplyProjection(branch.map(toReplayMessage) as never) as never) } as never, new Set([model.provider]));
+		let aborted = false;
+		const ctx = { ...createContext({ model, branchEntries: branch }), abort: () => { aborted = true; } };
+		const wire = await beforeProviderRequest({ payload: { model: model.id, input } }, ctx) as { input: unknown[] } | undefined;
+		expect(aborted).toBe(false);
+		expect(v2CompactCalls).toHaveLength(1);
+		expect(wire?.input).toContainEqual(compactionItem);
+	} finally {
+		create.mockRestore();
+	}
 });

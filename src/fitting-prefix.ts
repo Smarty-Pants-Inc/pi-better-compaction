@@ -76,6 +76,8 @@ export function sizeRequest(
 	branch: readonly SessionEntry[],
 	firstRequest: boolean,
 	limit: number,
+	// The session shows each aborted reply as one stopped assistant reply.
+	stoppedReplies = false,
 ): InputSizing {
 	let failure: "block" | "compact" | undefined;
 	let unmeasuredReplies = 0;
@@ -112,6 +114,8 @@ export function sizeRequest(
 			}
 			if (message.stopReason !== "error" && message.stopReason !== "aborted") {
 				unmeasuredReplies += message.content.filter(block => block.type !== "thinking").length;
+			} else if (message.stopReason === "aborted" && stoppedReplies) {
+				unmeasuredReplies += 1;
 			}
 		}
 	}

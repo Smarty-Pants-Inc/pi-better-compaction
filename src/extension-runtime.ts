@@ -45,6 +45,7 @@ import {
 	alignPrunedInput,
 	collectLiveTailMessages,
 	extractFreshAuthoritativePreamble,
+	liveTailStartMessageIndex,
 	rewriteResponsesPayloadWithNativeReplay,
 	serializeLiveTailToResponsesInput,
 } from "./payload-rewrite";
@@ -422,7 +423,7 @@ async function runResponsesV2Compact(
 ): Promise<ResponsesCompactOutcome> {
 	let starts = new Map<number, Message>();
 	// Rebuild history as this session's live requests show it (grammar-tool calls, stopped replies), so an
-	// inline history aligns and a split tail keeps Pi's item types (smarty-dev#25624, #25654).
+	// inline history aligns and a split tail keeps Pi's item types (tracker #25624, #25654).
 	const projection = getHistoryProjection(runtime.model, getSessionId(ctx));
 	const { grammarTools } = projection;
 	const instructions = buildCompactionInstructions(ctx.getSystemPrompt(), event.customInstructions);
@@ -449,7 +450,15 @@ async function runResponsesV2Compact(
 			const from = entry.details.keepResponse ? branchEntries.findIndex(item => item.id === entry.firstKeptEntryId) : index + 1;
 			if (from < 0) throw new InputBoundary();
 			const live = collectLiveTailMessages(branchEntries.slice(from).filter(item => item.id !== entry.id));
-			const tail = serializeMessagesToResponsesInput(runtime.currentModel, live, { messageStarts: starts, grammarTools, stoppedReplies });
+			// Number the tail's unsigned replies as Pi does over the whole projected history.
+			const startMessageIndex = liveTailStartMessageIndex({
+				model: runtime.currentModel, branchEntries, compactionEntry: entry, compactionIndex: index, grammarTools, stoppedReplies,
+			});
+			// Inline, the live history holds Pi's section-update developer items: emit them as replay does.
+			const tail = serializeMessagesToResponsesInput(runtime.currentModel, live, {
+				messageStarts: starts, grammarTools, stoppedReplies, startMessageIndex,
+				...(inline ? { sectionUpdates: new Map() } : {}),
+			});
 			const previous = cloneOpaqueWindow(entry.details.compactedWindow) as ResponsesInputItem[];
 			starts = new Map([...starts].map(([i, message]) => [previous.length + i, message]));
 			return { model: runtime.currentModel.id, input: [...previous, ...tail], instructions };
@@ -518,7 +527,7 @@ async function runResponsesV2Compact(
 	// before_provider_request hook. Do not replay a previously uncertain
 	// send through this earlier path, including after a session reopen.
 	if (event.reason === "threshold" &&
-		sizeRequest({ ...request }, runtime.currentModel, branchEntries, true, limit).action === "block") {
+		sizeRequest({ ...request }, runtime.currentModel, branchEntries, true, limit, projection.stoppedReplies).action === "block") {
 		throw new InputBoundary();
 	}
 	let recovery = false;
@@ -1040,6 +1049,8 @@ async function preflight(
 	config: ExtensionConfig,
 	dependencies: ExtensionRuntimeDependencies,
 	state: RuntimeState,
+	// A replay already verified the fresh preamble, including interior section updates it validated.
+	verifiedPreamble?: { leadingInput: unknown[]; trailingInput: unknown[] },
 ) {
 	const model = runtime.currentModel;
 	if (config.compactionVersion !== "v2" || !(model.contextWindow > 0)) return payload;
@@ -1049,7 +1060,8 @@ async function preflight(
 	const limit = cache.get(key) ?? routeInputLimit(ctx, runtime);
 	cache.set(key, limit);
 	try {
-		const { action, tokens: tokensBefore } = sizeRequest(payload, model, branch, !state.seenRequest, limit);
+		const { stoppedReplies } = getHistoryProjection(runtime.model, getSessionId(ctx));
+		const { action, tokens: tokensBefore } = sizeRequest(payload, model, branch, !state.seenRequest, limit, stoppedReplies);
 		state.seenRequest = true;
 		state.measuring = action === "measure";
 		writeDebugArtifact("compaction-event", {
@@ -1059,9 +1071,9 @@ async function preflight(
 			return state.pendingResponsesReplay ? withOutputReserve(payload, runtime, limit) : payload;
 		}
 		if (action === "block") throw new InputBoundary();
-		const preamble = extractFreshAuthoritativePreamble(payload);
+		const preamble = verifiedPreamble ?? extractFreshAuthoritativePreamble(payload);
 		if (!preamble) throw new InputBoundary();
-		const { leadingInput, trailingInput } = preamble;
+		const { leadingInput, trailingInput } = preamble as { leadingInput: ResponsesInputItem[]; trailingInput: ResponsesInputItem[] };
 		const history = payload.input.slice(leadingInput.length, payload.input.length - trailingInput.length);
 		const frame = estimateInput({ ...payload, input: [...leadingInput, ...trailingInput] });
 		const event = {
@@ -1259,7 +1271,9 @@ async function handleBeforeProviderRequest(
 		ctx,
 	);
 
-	return preflight(rewrite.rewrittenPayload, runtime, branchEntries, ctx, config, dependencies, state);
+	return preflight(rewrite.rewrittenPayload, runtime, branchEntries, ctx, config, dependencies, state, {
+		leadingInput: rewrite.segments.freshPreamble, trailingInput: rewrite.segments.trailingPreamble,
+	});
 }
 
 // An opaque window has no recoverable transcript: /compact would make its loss permanent.
@@ -1548,7 +1562,7 @@ export function registerExtensionRuntime(
 			const spill = spills.find(s => s.toolCallId === message.toolCallId && s.timestamp === message.timestamp);
 			if (!spill) return message;
 			const item = compactedWindow[spill.index] as Record<string, unknown> | undefined;
-			// A grammar tool's spilled result keeps its custom output type (smarty-dev#25624).
+			// A grammar tool's spilled result keeps its custom output type.
 			if ((item?.type !== "function_call_output" && item?.type !== "custom_tool_call_output") ||
 				item.call_id !== message.toolCallId.split("|")[0] ||
 				typeof item.output !== "string") return message;
