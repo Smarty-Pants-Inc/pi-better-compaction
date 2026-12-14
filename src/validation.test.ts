@@ -75,6 +75,8 @@ type HookHarnessOptions = {
 	anthropicCompactResult?: Record<string, unknown>;
 	/** Replaces the stub fallback, e.g. with the real runNativeFallbackCompaction. */
 	nativeFallback?: (args: Record<string, unknown>) => Promise<unknown>;
+	/** A managed launch: the launcher's binding (registration argument) and this launch's route mask. */
+	managed?: { binding: unknown; routeMask: unknown };
 };
 
 const defaultModel: TestModel = {
@@ -388,7 +390,9 @@ async function loadHookHarness(options: HookHarnessOptions = {}): Promise<{
 					}
 				) as never;
 			},
+			...(options.managed ? { readRouteMask: () => options.managed!.routeMask as never } : {}),
 		},
+		options.managed?.binding,
 	);
 
 	const sessionBeforeCompact = handlers.get("session_before_compact");
@@ -1599,6 +1603,70 @@ test("recorded failure, live Claude run 2026-12-14 row 3: a refused Claude compa
 		},
 	}]);
 	expect(warned).toContain("native compaction refused (HTTP 400); used a local summary by cliproxyapi-anthropic/claude-sonnet-5-5");
+});
+
+/** The launcher's binding for claudeRoute, and the route mask it writes for that launch. */
+const CLAUDE_BINDING = {
+	v: 1, provider: claudeRoute.provider, api: "anthropic-messages", model: claudeRoute.id, broker: claudeRoute.baseUrl,
+	tag: `pbc-route/v1/${"a".repeat(64)}`,
+} as const;
+const CLAUDE_MANAGED = { binding: CLAUDE_BINDING, routeMask: { kind: "present", expected: { kind: "valid", binding: CLAUDE_BINDING } } };
+
+test.each([
+	["manual", "rpc"],
+	["manual", "tui"],
+	["threshold", "rpc"],
+] as const)("caught failure: a managed Claude %s compaction whose native summary is refused (%s mode) cancels before any local summary, unless it is automatic", async (reason, mode) => {
+	const { runNativeFallbackCompaction } = await import("./native-fallback");
+	// Every summary request the local fallback would send through the current model.
+	const summaryRequests: unknown[] = [];
+	const ui: string[] = [];
+	const { sessionBeforeCompact, anthropicCalls, fallbackCalls, appended, hooks } = await loadHookHarness({
+		managed: CLAUDE_MANAGED,
+		anthropicCompactResult: { ok: false, reason: "request-failed", status: 400, errorMessage: `400 ${PLANTED_PROVIDER_TEXT}` },
+		nativeFallback: (args) => runNativeFallbackCompaction({
+			...(args as unknown as Parameters<typeof runNativeFallbackCompaction>[0]),
+			compactFn: (async (preparation: { firstKeptEntryId: string; tokensBefore: number }, model: unknown) => {
+				summaryRequests.push(model);
+				return { summary: "## Goal\nLocal summary.", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore, details: {} };
+			}) as never,
+		}),
+	});
+	const user = createUserEntry("u_managed", "Step D-R3load. Read the file.");
+	const base = createContext({ branchEntries: [user], model: claudeRoute });
+	const ctx = {
+		...base,
+		// Pi's RPC mode has a UI whose notifications a driver may drop.
+		hasUI: true, mode, ui: { notify: (text: string) => ui.push(text) },
+		sessionManager: { ...base.sessionManager, getSessionId: () => `session-managed-${reason}-${mode}` },
+	};
+	const event = { ...refusedCompactEvent(user), reason };
+	try {
+		const { result, stderr } = await withStderr(() => sessionBeforeCompact(event, ctx));
+		// The bound route was used: the native summary request went out once and was refused.
+		expect(anthropicCalls).toHaveLength(1);
+		expect(`${ui.join("\n")}\n${stderr}\n${JSON.stringify(appended)}`).not.toContain(PLANTED_PROVIDER_TEXT);
+		const record = { v: 1, reason: "request-failed", provider: claudeRoute.provider, api: claudeRoute.api, model: claudeRoute.id, status: 400 };
+		const fallbackEntries = appended.filter((entry) => entry.customType === "pi-better-compaction.compaction-fallback");
+		if (reason === "manual") {
+			// The driver's signed-only guard would discard a local summary: cancel before writing one.
+			expect(result).toEqual({ cancel: true });
+			expect(fallbackCalls).toHaveLength(0);
+			expect(summaryRequests).toHaveLength(0);
+			expect(fallbackEntries).toEqual([{ customType: "pi-better-compaction.compaction-fallback", data: { ...record, via: "cancelled" } }]);
+			expect(ui.join("\n")).toContain("native compaction refused (HTTP 400); compaction cancelled, no local summary written");
+		} else {
+			// Automatic compaction keeps the marked local summary.
+			expect((result as { compaction?: { details?: unknown } }).compaction?.details).toMatchObject({ fallback: true, fallbackReason: "request-failed" });
+			expect(summaryRequests).toEqual([claudeRoute]);
+			expect(fallbackEntries).toEqual([{ customType: "pi-better-compaction.compaction-fallback", data: { ...record, via: "current-model" } }]);
+		}
+		// RPC mode: the warning also goes to stderr, content-free; a terminal UI shows it alone.
+		if (mode === "rpc") expect(stderr).toContain("pi-better-compaction: warning: native compaction refused (HTTP 400); ");
+		else expect(stderr).toBe("");
+	} finally {
+		await hooks.get("session_shutdown")?.({}, ctx);
+	}
 });
 
 /** Provider error text the warnings must never carry (a Responses error body can hold anything). */

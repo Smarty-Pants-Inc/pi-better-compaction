@@ -123,8 +123,11 @@ export type CompactionFallbackRecord = {
 	model: string | null;
 	/** HTTP status of the refused native request, when there was one. */
 	status: number | null;
-	/** What wrote the summary instead: the configured model, the current model, or Pi itself. */
-	via: "configured-model" | "current-model" | "pi-default";
+	/**
+	 * What wrote the summary instead: the configured model, the current model, or Pi itself;
+	 * `cancelled` when none was written (a managed launch's manual compaction).
+	 */
+	via: "configured-model" | "current-model" | "pi-default" | "cancelled";
 };
 
 export type ExtensionRuntimeDependencies = {
@@ -311,11 +314,15 @@ function notifyWarning(ctx: ExtensionContext, message: string): void {
 	}
 }
 
-/** A warning that is never silent: Pi's UI when there is one, otherwise a stderr line. */
+/**
+ * A warning that is never silent: Pi's UI when there is one, otherwise a stderr line.
+ * In Pi's RPC mode the UI is the RPC client's, which may drop notifications, so the
+ * line also goes to stderr (stdout carries the protocol). Callers pass fixed text only.
+ */
 function notifyLoud(ctx: ExtensionContext, message: string): void {
 	if (ctx.hasUI) {
 		notifyWarning(ctx, message);
-		return;
+		if ((ctx as { mode?: unknown }).mode !== "rpc") return;
 	}
 	try {
 		process.stderr.write(`${EXTENSION_ID}: warning: ${message}\n`);
@@ -1204,6 +1211,20 @@ async function handleSessionBeforeCompact(
 			return { cancel: true };
 		}
 		nativeFailure = anthropicOutcome.failure;
+		// A managed launch's manual compaction accepts only a signed checkpoint (the
+		// launcher's guard cancels anything else). Cancel before any local summary is
+		// requested, so the history is not sent again only to be discarded. A failure
+		// is only set once the route resolved, which in a managed launch means bound.
+		if (nativeFailure && event.reason === "manual" && isManagedLaunch(state)) {
+			reportCompactionFallback(ctx, state, nativeFailure, "cancelled");
+			writeDebugArtifact(
+				"compaction-event",
+				{ event: "session_before_compact.managed-cancel", nativeFailure },
+				config,
+				ctx,
+			);
+			return { cancel: true };
+		}
 		// failed: fall through; the Responses branch declines and the fallback runs.
 	}
 
@@ -1338,7 +1359,7 @@ function reportCompactionFallback(
 	state: RuntimeState,
 	failure: NativeCompactionFailure,
 	via: CompactionFallbackRecord["via"],
-	writer: string,
+	writer?: string,
 ): void {
 	const record: CompactionFallbackRecord = {
 		v: 1,
@@ -1352,7 +1373,10 @@ function reportCompactionFallback(
 	try {
 		state.record?.(COMPACTION_FALLBACK_ENTRY, record);
 	} catch { /* A journal write failure must not stop the compaction. */ }
-	notifyLoud(ctx, `${describeNativeFailure(failure.reason, record.status)}; used a local summary by ${writer}, not a native checkpoint`);
+	const outcome = via === "cancelled"
+		? "compaction cancelled, no local summary written"
+		: `used a local summary by ${writer}, not a native checkpoint`;
+	notifyLoud(ctx, `${describeNativeFailure(failure.reason, record.status)}; ${outcome}`);
 }
 
 /** Fixed descriptions of native failure reasons. Never provider text. */
