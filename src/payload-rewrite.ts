@@ -66,7 +66,11 @@ export type NativeReplayPayloadRewriteFailureReason =
 	| "unsupported-instructions"
 	| "invalid-compacted-window"
 	| "unexpected-compaction-after-boundary"
-	| "expected-pi-replay-mismatch";
+	| "expected-pi-replay-mismatch"
+	// A context_edit after the checkpoint reaches an item of its window that cannot be corrected.
+	| "edited-compacted-history"
+	// What would be sent cannot be built from masked clones.
+	| "unmasked-history";
 
 export type NativeReplayPayloadRewriteFailure = {
 	ok: false;
@@ -351,6 +355,146 @@ function projectReplayBranch(entries: readonly SessionEntry[]) {
 	})));
 }
 
+/**
+ * What a masking build sends for Pi's items `actual` (in Pi's order), aligned by `indices` with the projection
+ * `expected`: the same position of `send`, a projection of masked clones of the same history. A tool output Pi
+ * shows differently from the projection (pruned or spilled) is masked as shown by `maskOutput`. Only positions
+ * `include` accepts are returned. Undefined when the two projections differ in shape or an output cannot be masked.
+ */
+export function sendableItems(
+	actual: readonly unknown[],
+	indices: readonly number[],
+	expected: readonly unknown[],
+	send: readonly unknown[],
+	maskOutput: (item: Record<string, unknown>) => Record<string, unknown> | undefined,
+	include: (index: number) => boolean = () => true,
+): unknown[] | undefined {
+	if (send.length !== expected.length || indices.length !== actual.length) return undefined;
+	const out: unknown[] = [];
+	for (const [at, item] of actual.entries()) {
+		const index = indices[at]!;
+		if (!include(index)) continue;
+		if (isToolOutput(item) && !areEquivalentValues(item, expected[index])) {
+			const masked = maskOutput(item);
+			if (!masked) return undefined;
+			out.push(masked);
+		} else {
+			if (send[index] === undefined) return undefined;
+			out.push(structuredClone(send[index]));
+		}
+	}
+	return out;
+}
+
+/**
+ * A masking build's copy of Pi's own request for a branch (no native checkpoint replayed): Pi's prompt items kept,
+ * its history verified against Pi's projection of `branchEntries` and sent from the same projection of
+ * `maskedEntries`, masked clones of that branch (see `sendableItems`). Undefined when either cannot be established.
+ */
+export function maskedPiPayload<TApi extends Api>(args: {
+	model: Model<TApi>;
+	payload: ResponsesCompatibleRequestPayload;
+	branchEntries: readonly SessionEntry[];
+	maskedEntries: readonly SessionEntry[];
+	maskOutput: (item: Record<string, unknown>) => Record<string, unknown> | undefined;
+}): ResponsesCompatibleRequestPayload | undefined {
+	const preamble = extractFreshAuthoritativePreamble(args.payload);
+	if (!preamble || !Array.isArray(args.payload.input)) return undefined;
+	const history = args.payload.input.slice(preamble.leadingInput.length, args.payload.input.length - preamble.trailingInput.length);
+	const raw = projectReplayBranch(args.branchEntries).messages;
+	const masked = projectReplayBranch(args.maskedEntries).messages;
+	const grammarTools = grammarToolsFromPayload(args.payload);
+	for (const [matchLegacyThinking, stoppedReplies] of [[false, false], [true, false], [false, true], [true, true]]) {
+		const options = { matchLegacyThinking, stoppedReplies, grammarTools };
+		const expected = serializeMessagesToResponsesInput(args.model, [...raw], options);
+		const indices = alignPrunedInput(history, expected);
+		if (!indices) continue;
+		const sent = sendableItems(history, indices, expected, serializeMessagesToResponsesInput(args.model, [...masked], options), args.maskOutput);
+		return sent && { ...args.payload, input: [...preamble.leadingInput, ...sent, ...preamble.trailingInput] as ResponsesInputItem[] };
+	}
+	return undefined;
+}
+
+/**
+ * The session entry each message of `messages` was projected from, aligned by index, when `messages` is Pi's
+ * projection of `entries` (the same count and roles); undefined otherwise. A window records these so that a later
+ * context_edit can be applied to what it retained.
+ */
+export function projectionEntryIds(entries: readonly SessionEntry[], messages: readonly AgentMessage[]): (string | undefined)[] | undefined {
+	try {
+		const projected = projectReplayBranch(entries).entries.flatMap(({ sourceEntry, messages: own }) =>
+			own.map((message) => ({ id: sourceEntry.type === "compaction" ? undefined : sourceEntry.id, role: message.role })));
+		if (projected.length !== messages.length || projected.some((item, index) => item.role !== messages[index]!.role)) return undefined;
+		return projected.map((item) => item.id);
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * The stored window with every context_edit made after its checkpoint applied, as Pi applies them to the history it
+ * shows: a retained message whose entry was replaced is serialized again from the replacement (masked first, when a
+ * masking hook is given), and one whose entry was omitted is dropped. `index` maps a stored position to its new one
+ * (undefined: dropped). Not ok when an edit reaches an item the window cannot rebuild (the opaque item's live tail,
+ * or a window without recorded sources), or the masking hook does not answer: the stored window would replay text
+ * the session has since corrected.
+ */
+export function correctCompactedWindow<TApi extends Api>(args: {
+	model: Model<TApi>;
+	branchEntries: readonly SessionEntry[];
+	compactionEntry: NativeCompactionEntry;
+	mask?: (messages: AgentMessage[]) => AgentMessage[] | undefined;
+}): { ok: true; window: unknown[]; index: (position: number) => number | undefined } | { ok: false } {
+	const window = args.compactionEntry.details.compactedWindow.map((item) => structuredClone(item));
+	const boundary = args.branchEntries.findIndex((entry) => entry.id === args.compactionEntry.id);
+	const edits = new Map<string, SessionEntry>();
+	for (const entry of args.branchEntries.slice(boundary + 1)) {
+		if (entry.type === "context_edit") edits.set((entry as { targetId: string }).targetId, entry);
+	}
+	const identity = { ok: true as const, window, index: (position: number) => position };
+	if (!edits.size) return identity;
+	const ids = args.compactionEntry.details.entryIds;
+	if (!ids) {
+		// An older window, without recorded sources. A retained copy of an edited message cannot be placed by
+		// source, so the window is not replayed if any item could be one: a conservative check, never used to
+		// identify an item, only to refuse.
+		const stored = new Set(window.map((item) => JSON.stringify(item)));
+		for (const entry of args.branchEntries.slice(0, Math.max(0, boundary))) {
+			if (!edits.has(entry.id)) continue;
+			const original = projectReplayBranch([entry]).messages;
+			if (serializeMessagesToResponsesInput(args.model, [...original]).some((item) => stored.has(JSON.stringify(item)))) return { ok: false };
+		}
+		return identity;
+	}
+	const opaque = window.findIndex((item) => (item as { type?: unknown }).type === "compaction");
+	const dropped = new Set<number>();
+	for (const [at, id] of ids.entries()) {
+		const edit = id ? edits.get(id) : undefined;
+		if (!edit) continue;
+		const role = (window[at] as { role?: unknown }).role;
+		if (at > opaque || (role !== "user" && role !== "developer" && role !== "system")) return { ok: false };
+		const target = args.branchEntries.find((entry) => entry.id === id);
+		if (!target) return { ok: false };
+		let messages = buildSessionProjection([{ ...target, parentId: null }, { ...edit, parentId: target.id }] as SessionEntry[]).messages;
+		if (!messages.length) {
+			dropped.add(at);
+			continue;
+		}
+		if (args.mask) {
+			const masked = args.mask([...messages]);
+			if (!masked || masked.length !== messages.length) return { ok: false };
+			messages = masked;
+		}
+		const items = serializeMessagesToResponsesInput(args.model, [...messages]);
+		if (items.length !== 1) return { ok: false };
+		window[at] = items[0]!;
+	}
+	const positions: (number | undefined)[] = [];
+	let next = 0;
+	for (let at = 0; at < window.length; at++) positions.push(dropped.has(at) ? undefined : next++);
+	return { ok: true, window: window.filter((_, at) => !dropped.has(at)), index: (position) => positions[position] };
+}
+
 function createCompactionSummaryAgentMessage(entry: NativeCompactionEntry): AgentMessage {
 	return {
 		role: "compactionSummary",
@@ -409,6 +553,8 @@ type NativeReplayHistory = {
 	compactionSummaryMessage: AgentMessage;
 	preCompactionKeptMessages: AgentMessage[];
 	postCompactionTailMessages: AgentMessage[];
+	/** The entry each live-tail message was projected from. */
+	postCompactionTailEntries: Map<AgentMessage, string>;
 };
 
 /**
@@ -435,15 +581,17 @@ function projectNativeReplayHistory(
 	const tailIds = new Set(postCompactionEntries.map((entry) => entry.id));
 	const preCompactionKeptMessages: AgentMessage[] = [];
 	const postCompactionTailMessages: AgentMessage[] = [];
+	const postCompactionTailEntries = new Map<AgentMessage, string>();
 	for (const { sourceEntry, messages } of projected.entries) {
 		if (sourceEntry.type === "compaction") continue; // The checkpoint summary is required separately.
-		const target = tailIds.has(sourceEntry.id) ? postCompactionTailMessages : preCompactionKeptMessages;
-		target.push(...messages);
+		const tail = tailIds.has(sourceEntry.id);
+		(tail ? postCompactionTailMessages : preCompactionKeptMessages).push(...messages);
+		if (tail) for (const message of messages) postCompactionTailEntries.set(message, sourceEntry.id);
 	}
 	return { ok: true, history: {
 		boundaryIndex, firstKeptEntryIndex, preCompactionEntries, postCompactionEntries,
 		compactionSummaryMessage: createCompactionSummaryAgentMessage(compactionEntry),
-		preCompactionKeptMessages, postCompactionTailMessages,
+		preCompactionKeptMessages, postCompactionTailMessages, postCompactionTailEntries,
 	} };
 }
 
@@ -460,10 +608,14 @@ export function serializeNativeReplayTail<TApi extends Api>(args: {
 	stoppedReplies?: boolean;
 	sectionUpdates?: boolean;
 	messageStarts?: Map<number, Message>;
+	messageSources?: Map<number, AgentMessage>;
+	/** Filled with the entry each live-tail message was projected from. */
+	messageEntries?: Map<AgentMessage, string>;
 }): ResponsesInputItem[] | undefined {
 	const projected = projectNativeReplayHistory(args.branchEntries, args.compactionEntry);
 	if (!projected.ok) return undefined;
-	const { compactionSummaryMessage, preCompactionKeptMessages, postCompactionTailMessages } = projected.history;
+	const { compactionSummaryMessage, preCompactionKeptMessages, postCompactionTailMessages, postCompactionTailEntries } = projected.history;
+	for (const [message, id] of postCompactionTailEntries) args.messageEntries?.set(message, id);
 	const options = () => ({
 		grammarTools: args.grammarTools, stoppedReplies: args.stoppedReplies,
 		...(args.sectionUpdates ? { sectionUpdates: new Map<number, ResponsesInputMessageItem>() } : {}),
@@ -474,7 +626,20 @@ export function serializeNativeReplayTail<TApi extends Api>(args: {
 	});
 	return serializeMessagesToResponsesInput(args.model, postCompactionTailMessages, {
 		...options(), startMessageIndex: out.value, messageStarts: args.messageStarts,
+		messageSources: args.messageSources,
 	});
+}
+
+/**
+ * The messages Pi keeps after a pending compaction, as it projects them: from the first kept entry to the leaf.
+ * A native checkpoint replaces them too, so a text summary of the compacted range covers them. Undefined when
+ * the first kept entry is not in the projection.
+ */
+export function collectKeptMessages(entries: readonly SessionEntry[], firstKeptEntryId: string): AgentMessage[] | undefined {
+	const projected = projectReplayBranch(entries).entries;
+	const start = projected.findIndex((entry) => entry.sourceEntry.id === firstKeptEntryId);
+	if (start < 0) return undefined;
+	return projected.slice(start).filter((entry) => entry.sourceEntry.type !== "compaction").flatMap((entry) => entry.messages);
 }
 
 export function collectLiveTailMessages(entries: readonly SessionEntry[]): AgentMessage[] {
@@ -498,6 +663,13 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 	payload: ResponsesCompatibleRequestPayload;
 	branchEntries: readonly SessionEntry[];
 	compactionEntry: NativeCompactionEntry;
+	/** A masking build's hook, for a window item serialized again from an edit's replacement. */
+	mask?: (messages: AgentMessage[]) => AgentMessage[] | undefined;
+	/**
+	 * A masking build: the live tail sent is serialized from these masked clones of the branch, aligned with Pi's
+	 * request, never Pi's own items; a tool output Pi shows differently (pruned) is masked as shown.
+	 */
+	send?: { entries: readonly SessionEntry[]; maskOutput: (item: Record<string, unknown>) => Record<string, unknown> | undefined };
 }): NativeReplayPayloadRewriteResult {
 	const projectedHistory = projectNativeReplayHistory(args.branchEntries, args.compactionEntry);
 	if (!projectedHistory.ok) return projectedHistory;
@@ -526,13 +698,16 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 		};
 	}
 
-	const compactedWindow = cloneOpaqueCompactedWindow(args.compactionEntry.details.compactedWindow);
-	if (!compactedWindow) {
+	if (!cloneOpaqueCompactedWindow(args.compactionEntry.details.compactedWindow)) {
 		return {
 			ok: false,
 			reason: "invalid-compacted-window",
 		};
 	}
+	// The continuation shows what the session shows: an edit made after the checkpoint applies to the window too.
+	const corrected = correctCompactedWindow(args);
+	if (!corrected.ok) return { ok: false, reason: "edited-compacted-history" };
+	const compactedWindow = corrected.window;
 
 	const history = [compactionSummaryMessage, ...preCompactionKeptMessages, ...postCompactionTailMessages];
 	const grammarTools = grammarToolsFromPayload(args.payload);
@@ -610,6 +785,19 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 			reason: "expected-pi-replay-mismatch",
 		};
 	}
+	let sentTail: ResponsesInputItem[] = actualPostCompactionTail;
+	if (args.send) {
+		const masked = projectNativeReplayHistory(args.send.entries, args.compactionEntry);
+		if (!masked.ok) return { ok: false, reason: "unmasked-history" };
+		const { compactionSummaryMessage: summary, preCompactionKeptMessages: kept, postCompactionTailMessages: tail } = masked.history;
+		const sendInput = [...freshPreamble.leadingInput, ...serializeMessagesToResponsesInput(args.model, [summary, ...kept, ...tail], {
+			sectionUpdates: edgePreamble ? undefined : new Map<number, ResponsesInputMessageItem>(), matchLegacyThinking, grammarTools, stoppedReplies,
+		}), ...freshPreamble.trailingInput];
+		const sent = sendableItems(args.payload.input, aligned, originalPiReplayInput, sendInput, args.send.maskOutput,
+			(index) => index >= tailStartIndex && index < tailEndIndex);
+		if (!sent) return { ok: false, reason: "unmasked-history" };
+		sentTail = sent as ResponsesInputItem[];
+	}
 
 	const preCompactionKeptWindow = createReplaySlice(
 		preCompactionEntries,
@@ -638,7 +826,7 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 			replayInput: [
 				...freshPreamble.leadingInput,
 				...compactedWindow,
-				...actualPostCompactionTail,
+				...sentTail,
 				...freshPreamble.trailingInput,
 			],
 		},
@@ -648,7 +836,7 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 			input: [
 				...freshPreamble.leadingInput,
 				...compactedWindow,
-				...actualPostCompactionTail,
+				...sentTail,
 				...freshPreamble.trailingInput,
 			],
 		},
@@ -664,11 +852,6 @@ export function buildNativeReplaySegments<TApi extends Api>(args: {
 	return buildNativeReplaySegmentsInternal(args);
 }
 
-export function rewriteResponsesPayloadWithNativeReplay<TApi extends Api>(args: {
-	model: Model<TApi>;
-	payload: ResponsesCompatibleRequestPayload;
-	branchEntries: readonly SessionEntry[];
-	compactionEntry: NativeCompactionEntry;
-}): NativeReplayPayloadRewriteResult {
+export function rewriteResponsesPayloadWithNativeReplay<TApi extends Api>(args: Parameters<typeof buildNativeReplaySegmentsInternal<TApi>>[0]): NativeReplayPayloadRewriteResult {
 	return buildNativeReplaySegmentsInternal(args);
 }
