@@ -133,7 +133,7 @@ function turnEnd(errorMessage: string) {
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
 
-function harness(anthropicResult: Record<string, unknown> = { ok: true, block: BLOCK, messageId: "msg_1" }) {
+function harness(anthropicResult: Record<string, unknown> = { ok: true, block: BLOCK, messageId: "msg_1", model: "claude-opus-5-5" }) {
 	const handlers = new Map<string, Handler>();
 	const anthropicCalls: Array<Record<string, unknown>> = [];
 	const fallbackCalls: unknown[] = [];
@@ -296,7 +296,7 @@ describe("executeAnthropicCompaction", () => {
 					return { stopReason: "error", errorMessage: "Unhandled stop reason: compaction" };
 				}) as never,
 			});
-			expect(result).toEqual({ ok: true, block: BLOCK, messageId: "msg_1" });
+			expect(result).toEqual({ ok: true, block: BLOCK, messageId: "msg_1", model: "claude-opus-5-5" });
 			expect(sentBody?.compaction).toEqual({ type: "summarize" });
 			expect(sentBody?.betas).toEqual([ANTHROPIC_COMPACTION_BETA]);
 		} finally {
@@ -322,6 +322,87 @@ describe("executeAnthropicCompaction", () => {
 		} finally {
 			globalThis.fetch = originalFetch;
 		}
+	});
+});
+
+// Guard (merge of the custom-tool replay fixes into the route-binding fixes): a grammar tool (Pi's codemode)
+// is a custom tool only on the Responses wire. pi-ai's own Anthropic serializer declares it with an
+// input_schema and replays its calls (including one first made as a Responses custom call) as tool_use, so
+// the summary request's tool check covers it like any other tool: declared, it is sent; undeclared, it is not.
+describe("summary tool check with a grammar tool, through pi-ai's own Anthropic serializer", () => {
+	const model = { ...opus, name: "opus", maxTokens: 8192, contextWindow: 200000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+	const codemode = {
+		name: "codemode",
+		description: "Run code",
+		parameters: { type: "object", properties: { code: { type: "string" } }, required: ["code"] },
+		constrainedSampling: { type: "grammar", variants: { openai_lark: "start: /.+/" } },
+	};
+	const bash = { name: "bash", description: "Run bash", parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } };
+	// The codemode call was made on a Responses model as a custom tool call (ctc_ item id).
+	const history = [
+		{ role: "user", content: [{ type: "text", text: "report" }], timestamp: 1 },
+		{
+			role: "assistant", api: "openai-responses", provider: "cliproxyapi", model: "gpt-6-astra", stopReason: "toolUse", timestamp: 2,
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			content: [{ type: "toolCall", id: "call_cm|ctc_cm", name: "codemode", arguments: { code: "return report();" } }],
+		},
+		{ role: "toolResult", toolCallId: "call_cm|ctc_cm", toolName: "codemode", content: [{ type: "text", text: "done" }], isError: false, timestamp: 3 },
+	];
+
+	/** The tools of a live Anthropic request, as pi-ai builds it for Pi's tool list. */
+	async function liveTools(): Promise<Array<Record<string, unknown>>> {
+		const { completeSimple } = await import("@earendil-works/pi-ai/compat");
+		let tools: Array<Record<string, unknown>> | undefined;
+		await completeSimple(model as never, { systemPrompt: "sys", messages: [{ role: "user", content: "hi", timestamp: 1 }], tools: [codemode, bash] } as never, {
+			apiKey: "test-key",
+			onPayload: (payload: unknown) => {
+				tools = structuredClone((payload as { tools: Array<Record<string, unknown>> }).tools);
+				throw new Error("captured");
+			},
+		} as never);
+		if (!tools) throw new Error("no live payload");
+		return tools;
+	}
+
+	async function summarize(tools: unknown[]) {
+		const originalFetch = globalThis.fetch;
+		const bodies: Array<Record<string, any>> = [];
+		globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+			bodies.push(JSON.parse(String(init?.body)));
+			return new Response(compactionSse(), { status: 200, headers: { "content-type": "text/event-stream" } });
+		}) as typeof fetch;
+		try {
+			const result = await executeAnthropicCompaction({ model: model as never, apiKey: "test-key", systemPrompt: "sys", messages: history as never, tools });
+			return { result, bodies };
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	}
+
+	test("guard: a declared grammar tool's call is covered, so the summary is sent", async () => {
+		const tools = await liveTools();
+		expect(tools.find((tool) => tool.name === "codemode")?.input_schema).toBeObject();
+		const { result, bodies } = await summarize(tools);
+		expect(result).toMatchObject({ ok: true, block: BLOCK });
+		expect(bodies).toHaveLength(1);
+		const uses = bodies[0]!.messages.flatMap((message: any) => Array.isArray(message.content) ? message.content : [])
+			.filter((part: any) => part.type === "tool_use").map((part: any) => part.name);
+		expect(uses).toEqual(["codemode"]);
+	});
+
+	test("guard: an undeclared grammar tool's call is not sent", async () => {
+		const tools = (await liveTools()).filter((tool) => tool.name !== "codemode");
+		const { result, bodies } = await summarize(tools);
+		expect(result).toEqual({ ok: false, reason: "tools-undeclared", undeclaredTools: ["codemode"] });
+		expect(bodies).toHaveLength(0);
+	});
+
+	test("guard: a grammar tool declared in Responses form (no input_schema) does not cover its call", async () => {
+		const tools = [...(await liveTools()).filter((tool) => tool.name !== "codemode"),
+			{ type: "custom", name: "codemode", description: "Run code", format: { type: "grammar", syntax: "lark", definition: "start: /.+/" } }];
+		const { result, bodies } = await summarize(tools);
+		expect(result).toEqual({ ok: false, reason: "tools-undeclared", undeclaredTools: ["codemode"] });
+		expect(bodies).toHaveLength(0);
 	});
 });
 
@@ -381,7 +462,7 @@ describe("executeAnthropicCompaction with a gateway that injects context_managem
 		const { result, sent } = await withGateway(() =>
 			executeAnthropicCompaction({ ...base, complete: fakeComplete(source) }),
 		);
-		expect(result).toEqual({ ok: true, block: BLOCK, messageId: "msg_1", retriedWithoutThinking: true });
+		expect(result).toEqual({ ok: true, block: BLOCK, messageId: "msg_1", model: "claude-opus-5-5", retriedWithoutThinking: true });
 		expect(sent).toHaveLength(2);
 		expect(sent[0]!.thinking).toEqual(THINKING);
 		expect(sent[1]!.thinking).toBeUndefined();
@@ -553,7 +634,7 @@ describe("runtime", () => {
 
 	test("Anthropic affinity 409 recompacts the plain summary without the retired block and resends once", async () => {
 		const fresh = { ...BLOCK, signature: "sig-current-account" };
-		const h = harness({ ok: true, block: fresh, messageId: "msg_fresh" });
+		const h = harness({ ok: true, block: fresh, messageId: "msg_fresh", model: "claude-opus-5-5" });
 		const branch: unknown[] = [userEntry("kept", "kept"), anthropicCompactionEntry("c1", "kept"), userEntry("u2", "next question")];
 		await h.call("before_provider_request", { payload: piPayload() }, h.context(opus, branch));
 		branch.push({ type: "message", id: "a1", message: rejectedTurn(AFFINITY_409) });

@@ -10,8 +10,13 @@
 /** Token budget for retained messages (matches codex-rs RETAINED_MESSAGE_TOKEN_BUDGET). */
 export const RETAINED_MESSAGE_TOKEN_BUDGET = 65_536;
 
-/** Messages larger than this are excluded even if they are of a retained role. */
-const MAX_SINGLE_ITEM_TOKENS = 10_000;
+/**
+ * Default per-item cap: messages larger than this are excluded even if they are of a retained role.
+ * codex-rs uses 10_000; hosts that wrap the first prompt in a large envelope (Paperclip's is ~11k
+ * estimated tokens) would lose their first message, so the default is higher and configurable
+ * (`retainedMessageMaxItemTokens`).
+ */
+export const MAX_SINGLE_ITEM_TOKENS = 32_768;
 
 /** Rough chars-per-token ratio for budget estimation. */
 const CHARS_PER_TOKEN = 4;
@@ -58,41 +63,93 @@ export function isRetainedItem(item: unknown): boolean {
 	return false;
 }
 
+/** Marks where the middle of an oversized newest user message was cut. */
+export function retainedCutMarker(cutChars: number): string {
+	return `\n\n[... ${cutChars} characters cut here so this message fits beside the compaction ...]\n\n`;
+}
+
+/**
+ * The newest user message cut to `maxTokens`: each text part keeps its start and end around a marked cut,
+ * in proportion to its length. Other parts (images) stay whole.
+ */
+function truncateUserMessage(item: Record<string, unknown>, maxTokens: number): Record<string, unknown> {
+	const copy = structuredClone(item);
+	const parts: Array<{ get: () => string; set: (text: string) => void }> = [];
+	if (typeof copy.content === "string") {
+		parts.push({ get: () => copy.content as string, set: (text) => { copy.content = text; } });
+	} else if (Array.isArray(copy.content)) {
+		for (const part of copy.content) {
+			if (isRecord(part) && typeof part.text === "string") parts.push({ get: () => part.text as string, set: (text) => { part.text = text; } });
+		}
+	}
+	const originals = parts.map((part) => part.get());
+	const total = originals.reduce((sum, text) => sum + text.length, 0);
+	if (total === 0) return copy;
+	// JSON escaping makes the estimate larger than the text, so shrink until the estimate fits.
+	let ratio = Math.min(1, maxTokens / estimateItemTokens(item));
+	for (let attempt = 0; attempt < 8; attempt++) {
+		parts.forEach((part, index) => {
+			const text = originals[index]!;
+			const keep = Math.floor(text.length * ratio);
+			if (keep >= text.length) return part.set(text);
+			const head = Math.ceil(keep / 2), tail = Math.floor(keep / 2);
+			part.set(text.slice(0, head) + retainedCutMarker(text.length - head - tail) + text.slice(text.length - tail));
+		});
+		const tokens = estimateItemTokens(copy);
+		if (tokens <= maxTokens) break;
+		ratio *= (maxTokens / tokens) * 0.98;
+	}
+	return copy;
+}
+
 /**
  * From a list of Responses API input items, select the most recent retained
  * messages that fit within the token budget. Items are selected newest-first
  * (reverse order) and returned in their original chronological order.
  *
- * Oversized individual items (> MAX_SINGLE_ITEM_TOKENS) are skipped.
+ * The newest user message is always kept: when it is larger than `maxItemTokens` it is cut to that size,
+ * start and end kept around a marked cut, never skipped. Otherwise the model would see, after the checkpoint,
+ * an older instruction as the latest one and answer it (tracker #25624 take 3; current codex-rs likewise
+ * truncates rather than drops the newest retained message, compact_remote_v2.rs). Other oversized individual
+ * items (> maxItemTokens) are skipped.
  */
 export function buildRetainedMessages(
 	input: readonly unknown[],
 	budget: number = RETAINED_MESSAGE_TOKEN_BUDGET,
+	maxItemTokens: number = MAX_SINGLE_ITEM_TOKENS,
 ): unknown[] {
+	let newestUser = -1;
+	for (let i = 0; i < input.length; i++) if (isRecord(input[i]) && (input[i] as Record<string, unknown>).role === "user") newestUser = i;
 	// Filter to retained roles first.
 	const retained: Array<{ index: number; item: unknown; tokens: number }> = [];
 	for (let i = 0; i < input.length; i++) {
-		const item = input[i];
+		let item = input[i];
 		if (!isRetainedItem(item)) continue;
 
-		const tokens = estimateItemTokens(item);
-		if (tokens > MAX_SINGLE_ITEM_TOKENS) continue;
+		let tokens = estimateItemTokens(item);
+		if (i === newestUser && tokens > Math.min(maxItemTokens, budget)) {
+			item = truncateUserMessage(item as Record<string, unknown>, Math.min(maxItemTokens, budget));
+			tokens = estimateItemTokens(item);
+			if (tokens > budget) continue; // A budget too small for even its frame keeps nothing.
+		} else if (tokens > maxItemTokens) continue;
 
 		retained.push({ index: i, item, tokens });
 	}
 
-	// Select from newest to oldest within the budget.
-	let remaining = budget;
-	const selected: typeof retained = [];
+	// Select from newest to oldest within what the newest user message leaves; that message is always kept.
+	const kept = retained.find((entry) => entry.index === newestUser);
+	let remaining = Math.max(0, budget - (kept?.tokens ?? 0));
+	const selected: typeof retained = kept ? [kept] : [];
 
 	for (let i = retained.length - 1; i >= 0; i--) {
 		const entry = retained[i]!;
+		if (entry === kept) continue;
 		if (entry.tokens > remaining) break;
 		remaining -= entry.tokens;
 		selected.push(entry);
 	}
 
 	// Return in original chronological order.
-	selected.reverse();
+	selected.sort((left, right) => left.index - right.index);
 	return selected.map((entry) => structuredClone(entry.item));
 }

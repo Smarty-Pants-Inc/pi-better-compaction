@@ -31,3 +31,12 @@ export function testEvents(mask?: (messages: unknown[]) => unknown[]) {
 
 /** Masks nothing: returns clones, as a guard with nothing to hide does. */
 export const cloneMessages = (messages: unknown[]): unknown[] => messages.map((message) => structuredClone(message));
+
+/** An emit for a stand-in pi.events that answers the masking event with `mask` and ignores the rest. */
+export function maskingEmit(mask: (messages: unknown[]) => unknown[] = cloneMessages) {
+	return (channel: string, data: unknown) => {
+		if (channel !== MASK_MESSAGES_EVENT) return;
+		const request = data as MaskMessagesEvent;
+		request.result = mask(request.messages) as MaskMessagesEvent["result"];
+	};
+}

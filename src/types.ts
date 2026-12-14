@@ -1,5 +1,6 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { CompactionEntry, CompactionResult, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { MAX_SINGLE_ITEM_TOKENS } from "./retained-messages";
 
 export const EXTENSION_ID = "pi-better-compaction";
 export const DEFAULT_ARTIFACT_ROOT = "~/.pi/agent/artifacts/pi-better-compaction";
@@ -38,8 +39,8 @@ export type DebugArtifactKind =
 export type ExtensionConfig = {
 	enabled: boolean;
 	/**
-	 * Allow a Responses session whose latest compaction was not created by this extension
-	 * to restart native compaction from Pi's current serialized session context.
+	 * Allow restarting Responses compaction even when the latest non-native
+	 * compaction has no readable summary. Plain summaries need no opt-in.
 	 */
 	allowCompactionContinuityBreak: boolean;
 	/**
@@ -58,6 +59,11 @@ export type ExtensionConfig = {
 	 * V2 failures automatically fall back to V1.
 	 */
 	compactionVersion: CompactionVersion;
+	/**
+	 * Streaming compaction protocol only: a user/developer/system message estimated above this many tokens is not kept
+	 * beside the compaction blob. Default 32768, so a host's long first prompt envelope is kept.
+	 */
+	retainedMessageMaxItemTokens: number;
 	notifyOnLoad: boolean;
 	debug: boolean;
 	logProviderPayloads: boolean;
@@ -132,17 +138,15 @@ export type NativeCompactionIdentity = {
 };
 
 export type NativeCompactionDetails = NativeCompactionIdentity & {
+	/** Inline checkpoint committed at turn_end: the responding assistant and tools are live history. */
+	keepResponse?: boolean;
+	/** Only native spills: source tool identity and position of its reference in compactedWindow. */
+	spills?: { toolCallId: string; timestamp: number; index: number }[];
 	strategy: CompactionStrategy;
 	compactedWindow: unknown[];
 	compactResponseId?: string;
 	createdAt: string;
 	requestMeta?: NativeCompactionRequestMeta;
-	/**
-	 * True when the window covers only the range Pi summarized (the compaction preparation),
-	 * so replay keeps Pi's kept messages after it. Absent on older windows, which also cover
-	 * the kept messages.
-	 */
-	keptMessagesOutsideWindow?: true;
 };
 
 export type NativeCompactionEntry = CompactionEntry<NativeCompactionDetails> & { details: NativeCompactionDetails };
@@ -152,7 +156,6 @@ export type CreateNativeCompactionDetailsInput = NativeCompactionIdentity & {
 	compactResponseId?: string;
 	createdAt?: string;
 	requestMeta?: NativeCompactionRequestMeta;
-	keptMessagesOutsideWindow?: boolean;
 };
 
 export type CreateNativeCompactionResultInput = {
@@ -270,12 +273,15 @@ export function isNativeCompactionDetails(value: unknown): value is NativeCompac
 	return (
 		COMPACTION_STRATEGIES.includes(value.strategy) &&
 		isNativeCompactionIdentity(value as unknown) &&
+		(value.keepResponse === undefined || typeof value.keepResponse === "boolean") &&
+		(value.spills === undefined || (Array.isArray(value.spills) && value.spills.every(spill =>
+			isRecord(spill) && isNonEmptyString(spill.toolCallId) && isFiniteNonNegativeNumber(spill.timestamp) &&
+			Number.isSafeInteger(spill.index)))) &&
 		Array.isArray(value.compactedWindow) &&
 		value.compactedWindow.every(isCompactedWindowItem) &&
 		isNonEmptyString(value.createdAt) &&
 		(value.compactResponseId === undefined || isNonEmptyString(value.compactResponseId)) &&
-		(value.requestMeta === undefined || isNativeCompactionRequestMeta(value.requestMeta)) &&
-		(value.keptMessagesOutsideWindow === undefined || value.keptMessagesOutsideWindow === true)
+		(value.requestMeta === undefined || isNativeCompactionRequestMeta(value.requestMeta))
 	);
 }
 
@@ -304,7 +310,6 @@ export function createNativeCompactionDetails(
 					: {}),
 			}
 			: undefined,
-		...(input.keptMessagesOutsideWindow ? { keptMessagesOutsideWindow: true as const } : {}),
 	};
 }
 
@@ -327,6 +332,7 @@ export const DEFAULT_EXTENSION_CONFIG: ExtensionConfig = {
 	compactionThinkingLevel: "off",
 	responsesCompactApis: [...RESPONSES_COMPACT_CAPABLE_APIS],
 	compactionVersion: "v2",
+	retainedMessageMaxItemTokens: MAX_SINGLE_ITEM_TOKENS,
 	notifyOnLoad: false,
 	debug: false,
 	logProviderPayloads: false,

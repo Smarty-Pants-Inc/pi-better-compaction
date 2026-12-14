@@ -42,10 +42,12 @@
     "src/debug.ts",
     "src/details-store.ts",
     "src/extension-runtime.ts",
+    "src/fitting-prefix.ts",
     "src/native-fallback.ts",
     "src/payload-rewrite.ts",
     "src/request-context-cache.ts",
     "src/retained-messages.ts",
+    "src/route-binding.ts",
     "src/runtime.ts",
     "src/serializer.ts",
     "src/shared-headers.ts",
@@ -70,5 +72,10 @@
   "devDependencies": {
     "@types/bun": "^1.4.2",
     "typescript": "^7.0.2"
+  },
+  "overrides": {
+    "undici": "^8.12.2",
+    "cross-spawn": "^7.1.1",
+    "ws": "^8.23.0"
   }
 }

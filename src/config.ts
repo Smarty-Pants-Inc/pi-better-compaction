@@ -69,6 +69,15 @@ function toThresholdPercent(value: unknown, fieldPath: string, warnings: string[
 	return undefined;
 }
 
+function toPositiveInteger(value: unknown, fieldPath: string, warnings: string[]): number | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) {
+		return value;
+	}
+	warnings.push(`Ignoring ${fieldPath}: expected a positive integer.`);
+	return undefined;
+}
+
 function toModelSpec(value: unknown, fieldPath: string, warnings: string[]): string | null | undefined {
 	if (value === undefined) return undefined;
 	// Explicit null clears a spec, matching the documented "unset = current model" behavior.
@@ -167,6 +176,10 @@ export function loadExtensionConfig(configPath: string = CONFIG_PATH): LoadedExt
 		resolved.compactionVersion =
 			toCompactionVersion(raw.compactionVersion, "compactionVersion", warnings) ??
 			resolved.compactionVersion;
+
+		resolved.retainedMessageMaxItemTokens =
+			toPositiveInteger(raw.retainedMessageMaxItemTokens, "retainedMessageMaxItemTokens", warnings) ??
+			resolved.retainedMessageMaxItemTokens;
 
 		if (typeof raw.artifactRoot === "string" && raw.artifactRoot.trim().length > 0) {
 			resolved.artifactRoot = raw.artifactRoot.trim();

@@ -1,25 +1,37 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { Api, Model } from "@earendil-works/pi-ai";
-import type {
-	BranchSummaryEntry,
-	CustomMessageEntry,
-	SessionEntry,
-	SessionMessageEntry,
-} from "@earendil-works/pi-coding-agent";
+import type { Api, Message, Model, OpenAIResponsesCompat } from "@earendil-works/pi-ai";
+import { buildSessionProjection, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { ResponsesCompatibleRequestPayload } from "./runtime";
 import type { NativeCompactionEntry } from "./types";
 import {
 	compareResponsesInputParity,
+	type GrammarTools,
+	grammarToolsFromPayload,
+	hasStoppedReplies,
 	serializeMessagesToResponsesInput,
 	type ResponsesInputContentItem,
 	type ResponsesInputItem,
 	type ResponsesInputMessageItem,
 } from "./serializer";
 
+/**
+ * Pi (since its message-anchored tool declarations) can open the input with an
+ * `additional_tools` item that declares the tools of the leading system prompt. It is
+ * prompt-level, like the developer/system messages around it, and is replayed unchanged.
+ */
+export type ResponsesAdditionalToolsItem = {
+	type: "additional_tools";
+	role?: "developer" | "system";
+	tools: unknown[];
+	[key: string]: unknown;
+};
+
+export type ResponsesPreambleItem = ResponsesInputMessageItem | ResponsesAdditionalToolsItem;
+
 export type FreshAuthoritativePreamble = {
 	instructions?: string;
-	leadingInput: ResponsesInputMessageItem[];
-	trailingInput: ResponsesInputMessageItem[];
+	leadingInput: ResponsesPreambleItem[];
+	trailingInput: ResponsesPreambleItem[];
 };
 
 export type SerializedReplaySlice = {
@@ -32,13 +44,13 @@ export type NativeReplaySegments = {
 	boundaryIndex: number;
 	firstKeptEntryIndex: number;
 	instructions?: string;
-	freshPreamble: ResponsesInputMessageItem[];
-	trailingPreamble: ResponsesInputMessageItem[];
+	freshPreamble: ResponsesPreambleItem[];
+	trailingPreamble: ResponsesPreambleItem[];
 	compactionSummary: ResponsesInputItem[];
 	preCompactionKeptWindow: SerializedReplaySlice;
 	compactedWindow: unknown[];
 	postCompactionTail: SerializedReplaySlice;
-	originalPiReplayInput: ResponsesInputItem[];
+	originalPiReplayInput: Array<ResponsesInputItem | ResponsesPreambleItem>;
 	replayInput: unknown[];
 };
 
@@ -229,22 +241,34 @@ function areEquivalentValues(left: unknown, right: unknown): boolean {
 
 // Match pruned output runs by call ID; all other items must stay unchanged. -- PI/gpt-6-astra
 /** @internal — exported for unit testing only */
+/**
+ * Pi replays function and custom tool calls with `status: "completed"` (pi#12367, OpenAI's own shape);
+ * earlier Pi versions and this extension's serializer omit it. It is bookkeeping, not content, so
+ * alignment ignores it; the replayed tail keeps Pi's actual items unchanged.
+ */
+function withoutReplayStatus(item: unknown): unknown {
+	return isRecord(item) && (item.type === "function_call" || item.type === "custom_tool_call") ? { ...item, status: undefined } : item;
+}
+
+const isToolOutput = (item: unknown): item is Record<string, unknown> =>
+	isRecord(item) && (item.type === "function_call_output" || item.type === "custom_tool_call_output");
+
 export function alignPrunedInput(actual: readonly unknown[], expected: readonly unknown[]): number[] | undefined {
 	const indices: number[] = [];
 	let actualIndex = 0;
 	for (let expectedIndex = 0; expectedIndex < expected.length;) {
 		const item = expected[expectedIndex];
-		if (isRecord(item) && item.type === "function_call_output") {
+		if (isToolOutput(item)) {
 			const outputs = new Map<string, number>();
 			while (expectedIndex < expected.length) {
 				const output = expected[expectedIndex];
-				if (!isRecord(output) || output.type !== "function_call_output") break;
+				if (!isToolOutput(output)) break;
 				if (typeof output.call_id !== "string" || outputs.has(output.call_id)) return undefined;
 				outputs.set(output.call_id, expectedIndex++);
 			}
 			while (actualIndex < actual.length) {
 				const output = actual[actualIndex];
-				if (!isRecord(output) || output.type !== "function_call_output") break;
+				if (!isToolOutput(output)) break;
 				const index = typeof output.call_id === "string" ? outputs.get(output.call_id) : undefined;
 				if (index === undefined || !areEquivalentValues(
 					{ ...output, output: undefined },
@@ -256,7 +280,7 @@ export function alignPrunedInput(actual: readonly unknown[], expected: readonly 
 			}
 			if (outputs.size > 0) return undefined;
 		} else {
-			if (!areEquivalentValues(actual[actualIndex], item)) return undefined;
+			if (!areEquivalentValues(withoutReplayStatus(actual[actualIndex]), withoutReplayStatus(item))) return undefined;
 			indices.push(expectedIndex++);
 			actualIndex++;
 		}
@@ -264,61 +288,36 @@ export function alignPrunedInput(actual: readonly unknown[], expected: readonly 
 	return actualIndex === actual.length ? indices : undefined;
 }
 
-function toBranchSummaryMessage(entry: BranchSummaryEntry): AgentMessage {
-	return {
-		role: "branchSummary",
-		summary: entry.summary,
-		fromId: entry.fromId,
-		timestamp: new Date(entry.timestamp).getTime(),
-	} as AgentMessage;
+function isAdditionalToolsItem(item: unknown): item is ResponsesAdditionalToolsItem {
+	return (
+		isRecord(item) &&
+		item.type === "additional_tools" &&
+		(item.role === undefined || item.role === "developer" || item.role === "system") &&
+		Array.isArray(item.tools)
+	);
 }
 
-function toCustomMessage(entry: CustomMessageEntry): AgentMessage {
-	return {
-		role: "custom",
-		customType: entry.customType,
-		content: entry.content,
-		display: entry.display,
-		details: entry.details,
-		timestamp: new Date(entry.timestamp).getTime(),
-	} as AgentMessage;
+function isPromptEnvelopeItem(item: unknown): item is ResponsesPreambleItem {
+	return (isResponsesInputMessageItem(item) && isPreambleRole(item.role)) || isAdditionalToolsItem(item);
 }
 
-function toSessionMessage(entry: SessionMessageEntry): AgentMessage {
-	return entry.message;
-}
-
-function toReplayAgentMessage(entry: SessionEntry): AgentMessage | undefined {
-	if (entry.type === "message") {
-		return toSessionMessage(entry);
-	}
-
-	if (entry.type === "custom_message") {
-		return toCustomMessage(entry);
-	}
-
-	if (entry.type === "branch_summary") {
-		return toBranchSummaryMessage(entry);
-	}
-
-	return undefined;
-}
-
-function isPromptEnvelopeItem(item: unknown): item is ResponsesInputMessageItem {
-	return isResponsesInputMessageItem(item) && isPreambleRole(item.role);
+function clonePreambleItem(item: ResponsesPreambleItem): ResponsesPreambleItem {
+	return isAdditionalToolsItem(item)
+		? (cloneStructuredValue(item) as ResponsesAdditionalToolsItem)
+		: cloneResponsesInputMessageItem(item);
 }
 
 export function extractFreshAuthoritativePreamble(
 	payload: ResponsesCompatibleRequestPayload,
+	sectionUpdates?: ReadonlyMap<number, ResponsesInputMessageItem>,
 ): FreshAuthoritativePreamble | undefined {
 	if (payload.instructions !== undefined && typeof payload.instructions !== "string") {
 		return undefined;
 	}
 
-	// Developer/system items in Pi's Responses payload are prompt-level instructions,
-	// not transcript entries from session history. Preserve them in the same leading
-	// or trailing position that Pi authored so provider-added suffix prompts like
-	// GPT-5's trailing developer "# Juice: 0 !important" survive replay unchanged.
+	// Preserve prompt-level instructions on either edge, including provider suffixes.
+	// An interior instruction must exactly match a persisted tail update at this
+	// history offset. Callers without a verified tail (e.g. affinity recovery) refuse it.
 	let leadingBoundary = 0;
 	while (leadingBoundary < payload.input.length && isPromptEnvelopeItem(payload.input[leadingBoundary])) {
 		leadingBoundary += 1;
@@ -330,31 +329,26 @@ export function extractFreshAuthoritativePreamble(
 	}
 
 	for (let index = leadingBoundary; index < trailingBoundary; index++) {
-		if (isPromptEnvelopeItem(payload.input[index])) {
+		const item = payload.input[index];
+		if (isPromptEnvelopeItem(item) && !areEquivalentValues(item, sectionUpdates?.get(index - leadingBoundary))) {
 			return undefined;
 		}
 	}
 
 	return {
 		...(typeof payload.instructions === "string" ? { instructions: payload.instructions } : {}),
-		leadingInput: payload.input.slice(0, leadingBoundary).map((item) => cloneResponsesInputMessageItem(item as ResponsesInputMessageItem)),
+		leadingInput: payload.input.slice(0, leadingBoundary).map((item) => clonePreambleItem(item as ResponsesPreambleItem)),
 		trailingInput: payload.input
 			.slice(trailingBoundary)
-			.map((item) => cloneResponsesInputMessageItem(item as ResponsesInputMessageItem)),
+			.map((item) => clonePreambleItem(item as ResponsesPreambleItem)),
 	};
 }
 
-function collectReplayMessages(entries: readonly SessionEntry[]): AgentMessage[] {
-	const messages: AgentMessage[] = [];
-
-	for (const entry of entries) {
-		const message = toReplayAgentMessage(entry);
-		if (message) {
-			messages.push(message);
-		}
-	}
-
-	return messages;
+function projectReplayBranch(entries: readonly SessionEntry[]) {
+	// getBranch() is already root-to-leaf. Link just this slice for Pi's tree traversal.
+	return buildSessionProjection(entries.map((entry, index) => ({
+		...entry, parentId: entries[index - 1]?.id ?? null,
+	})));
 }
 
 function createCompactionSummaryAgentMessage(entry: NativeCompactionEntry): AgentMessage {
@@ -407,15 +401,96 @@ export function findEntriesStrictlyAfterCompactionBoundary(
 	return entries.slice(boundaryIndex + 1);
 }
 
+type NativeReplayHistory = {
+	boundaryIndex: number;
+	firstKeptEntryIndex: number;
+	preCompactionEntries: SessionEntry[];
+	postCompactionEntries: SessionEntry[];
+	compactionSummaryMessage: AgentMessage;
+	preCompactionKeptMessages: AgentMessage[];
+	postCompactionTailMessages: AgentMessage[];
+};
+
+/**
+ * The history Pi sends after a native checkpoint, projected once over the whole kept-to-leaf branch so edits
+ * after the checkpoint apply to kept entries too, and split into the kept window and the live tail by source.
+ * Replay compares against exactly this; preflight rebuilds the tail from it (tracker #25654).
+ */
+function projectNativeReplayHistory(
+	branchEntries: readonly SessionEntry[],
+	compactionEntry: NativeCompactionEntry,
+): { ok: true; history: NativeReplayHistory } | { ok: false; reason: "compaction-boundary-not-found" | "first-kept-entry-not-found" } {
+	const boundaryIndex = findCompactionBoundaryIndex(branchEntries, compactionEntry.id);
+	if (boundaryIndex === undefined) return { ok: false, reason: "compaction-boundary-not-found" };
+	const firstKeptEntryIndex = findEntryIndexByIdBeforeBoundary(branchEntries, compactionEntry.firstKeptEntryId, boundaryIndex);
+	if (firstKeptEntryIndex === undefined) return { ok: false, reason: "first-kept-entry-not-found" };
+	const preCompactionEntries = branchEntries.slice(firstKeptEntryIndex, boundaryIndex);
+	const postCompactionEntries = branchEntries.slice(boundaryIndex + 1);
+	// A preflight checkpoint covers the request, not the response that arrived
+	// before turn_end could commit it. Keep that response on the live side.
+	if (compactionEntry.details.keepResponse) postCompactionEntries.unshift(...preCompactionEntries.splice(0));
+	// Project both windows together: a context_edit in the tail can target a kept
+	// entry. Split by source, not message count, since an omitted entry emits nothing.
+	const projected = projectReplayBranch(branchEntries.slice(firstKeptEntryIndex));
+	const tailIds = new Set(postCompactionEntries.map((entry) => entry.id));
+	const preCompactionKeptMessages: AgentMessage[] = [];
+	const postCompactionTailMessages: AgentMessage[] = [];
+	for (const { sourceEntry, messages } of projected.entries) {
+		if (sourceEntry.type === "compaction") continue; // The checkpoint summary is required separately.
+		const target = tailIds.has(sourceEntry.id) ? postCompactionTailMessages : preCompactionKeptMessages;
+		target.push(...messages);
+	}
+	return { ok: true, history: {
+		boundaryIndex, firstKeptEntryIndex, preCompactionEntries, postCompactionEntries,
+		compactionSummaryMessage: createCompactionSummaryAgentMessage(compactionEntry),
+		preCompactionKeptMessages, postCompactionTailMessages,
+	} };
+}
+
+/**
+ * The live tail after a native checkpoint as Pi sends it, from the same projection replay verifies: the
+ * checkpoint summary and kept window are serialized only to number the tail's unsigned replies as Pi numbers
+ * them over the whole history. Undefined when the checkpoint's boundary or first kept entry is gone.
+ */
+export function serializeNativeReplayTail<TApi extends Api>(args: {
+	model: Model<TApi>;
+	branchEntries: readonly SessionEntry[];
+	compactionEntry: NativeCompactionEntry;
+	grammarTools?: GrammarTools;
+	stoppedReplies?: boolean;
+	sectionUpdates?: boolean;
+	messageStarts?: Map<number, Message>;
+}): ResponsesInputItem[] | undefined {
+	const projected = projectNativeReplayHistory(args.branchEntries, args.compactionEntry);
+	if (!projected.ok) return undefined;
+	const { compactionSummaryMessage, preCompactionKeptMessages, postCompactionTailMessages } = projected.history;
+	const options = () => ({
+		grammarTools: args.grammarTools, stoppedReplies: args.stoppedReplies,
+		...(args.sectionUpdates ? { sectionUpdates: new Map<number, ResponsesInputMessageItem>() } : {}),
+	});
+	const out = { value: 0 };
+	serializeMessagesToResponsesInput(args.model, [compactionSummaryMessage, ...preCompactionKeptMessages], {
+		...options(), messageIndexOut: out,
+	});
+	return serializeMessagesToResponsesInput(args.model, postCompactionTailMessages, {
+		...options(), startMessageIndex: out.value, messageStarts: args.messageStarts,
+	});
+}
+
 export function collectLiveTailMessages(entries: readonly SessionEntry[]): AgentMessage[] {
-	return collectReplayMessages(entries);
+	return projectReplayBranch(entries).messages;
 }
 
 export function serializeLiveTailToResponsesInput<TApi extends Api>(args: {
+	grammarTools?: GrammarTools;
+	stoppedReplies?: boolean;
 	model: Model<TApi>;
 	entries: readonly SessionEntry[];
 }): ResponsesInputItem[] {
-	return serializeMessagesToResponsesInput(args.model, collectReplayMessages(args.entries));
+	return serializeMessagesToResponsesInput(args.model, collectLiveTailMessages(args.entries), {
+		grammarTools: args.grammarTools,
+		stoppedReplies: args.stoppedReplies,
+	});
 }
 
 function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
@@ -424,32 +499,21 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 	branchEntries: readonly SessionEntry[];
 	compactionEntry: NativeCompactionEntry;
 }): NativeReplayPayloadRewriteResult {
-	const boundaryIndex = findCompactionBoundaryIndex(args.branchEntries, args.compactionEntry.id);
-	if (boundaryIndex === undefined) {
-		return {
-			ok: false,
-			reason: "compaction-boundary-not-found",
-		};
-	}
+	const projectedHistory = projectNativeReplayHistory(args.branchEntries, args.compactionEntry);
+	if (!projectedHistory.ok) return projectedHistory;
+	const {
+		boundaryIndex, firstKeptEntryIndex, preCompactionEntries, postCompactionEntries,
+		compactionSummaryMessage, preCompactionKeptMessages, postCompactionTailMessages,
+	} = projectedHistory.history;
 
-	const firstKeptEntryIndex = findEntryIndexByIdBeforeBoundary(
-		args.branchEntries,
-		args.compactionEntry.firstKeptEntryId,
-		boundaryIndex,
-	);
-	if (firstKeptEntryIndex === undefined) {
-		return {
-			ok: false,
-			reason: "first-kept-entry-not-found",
-		};
-	}
-
-	const freshPreamble = extractFreshAuthoritativePreamble(args.payload);
-	if (!freshPreamble) {
-		return {
-			ok: false,
-			reason: "unsupported-instructions",
-		};
+	// Pi can also collapse all prompt changes into the head. In that case
+	// preserve the existing replay path, even when the branch contains patches.
+	const edgePreamble = extractFreshAuthoritativePreamble(args.payload);
+	const compat = args.model.compat as OpenAIResponsesCompat | undefined;
+	const canReplayDeveloperUpdates = args.model.reasoning && compat?.supportsDeveloperRole !== false &&
+		compat?.supportsMidConvoSystemMessages !== false;
+	if (!edgePreamble && !canReplayDeveloperUpdates) {
+		return { ok: false, reason: "unsupported-instructions" };
 	}
 
 	const newerCompactionEntry = args.branchEntries
@@ -470,23 +534,46 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 		};
 	}
 
-	const preCompactionEntries = args.branchEntries.slice(firstKeptEntryIndex, boundaryIndex);
-	const postCompactionEntries = args.branchEntries.slice(boundaryIndex + 1);
-	const preCompactionKeptMessages = collectReplayMessages(preCompactionEntries);
-	const postCompactionTailMessages = collectReplayMessages(postCompactionEntries);
-	const compactionSummaryMessage = createCompactionSummaryAgentMessage(args.compactionEntry);
-	const serializedPiHistoryInput = serializeMessagesToResponsesInput(args.model, [
-		compactionSummaryMessage,
-		...preCompactionKeptMessages,
-		...postCompactionTailMessages,
-	]);
-	const originalPiReplayInput: ResponsesInputItem[] = [
-		...freshPreamble.leadingInput,
-		...serializedPiHistoryInput,
-		...freshPreamble.trailingInput,
-	];
+	const history = [compactionSummaryMessage, ...preCompactionKeptMessages, ...postCompactionTailMessages];
+	const grammarTools = grammarToolsFromPayload(args.payload);
+	const projectHistory = (matchLegacyThinking = false, stoppedReplies = false) => {
+		const sectionUpdates = edgePreamble ? undefined : new Map<number, ResponsesInputMessageItem>();
+		const input = serializeMessagesToResponsesInput(args.model, history, {
+			sectionUpdates, matchLegacyThinking, grammarTools, stoppedReplies,
+		});
+		const freshPreamble = edgePreamble ?? extractFreshAuthoritativePreamble(args.payload, sectionUpdates);
+		if (!freshPreamble) return undefined;
+		return {
+			freshPreamble,
+			matchLegacyThinking,
+			stoppedReplies,
+			originalPiReplayInput: [...freshPreamble.leadingInput, ...input, ...freshPreamble.trailingInput],
+		};
+	};
 
-	const originalIndices = alignPrunedInput(args.payload.input, originalPiReplayInput);
+	// Candidates, in order: stock; older Pi's readable foreign thinking items, which shift later ids and
+	// section offsets; and, when the history holds an aborted reply, each again as the Paperclip Pi driver
+	// shows stopped replies. A candidate is used only if it aligns exactly; one whose
+	// preamble cannot be validated is skipped, not fatal, since a stopped reply shifts section offsets too.
+	const candidates = [[false, false], [true, false], ...(hasStoppedReplies(history) ? [[false, true], [true, true]] : [])];
+	let projection: ReturnType<typeof projectHistory>;
+	let originalIndices: number[] | undefined;
+	let firstProjection: ReturnType<typeof projectHistory>;
+	for (const [legacy, stopped] of candidates) {
+		const candidate = projectHistory(legacy, stopped);
+		if (!candidate) continue;
+		firstProjection ??= candidate;
+		const indices = alignPrunedInput(args.payload.input, candidate.originalPiReplayInput);
+		if (indices) {
+			projection = candidate;
+			originalIndices = indices;
+			break;
+		}
+	}
+	if (!firstProjection) return { ok: false, reason: "unsupported-instructions" };
+	projection ??= firstProjection;
+	const { freshPreamble, originalPiReplayInput, matchLegacyThinking, stoppedReplies } = projection;
+
 	if (!originalIndices) {
 		const parity = compareResponsesInputParity(args.payload.input, originalPiReplayInput);
 		return {
@@ -503,11 +590,16 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 	const freshPreambleCount = freshPreamble.leadingInput.length;
 	const trailingPreambleCount = freshPreamble.trailingInput.length;
 	const compactionSummaryCount = serializeMessagesToResponsesInput(args.model, [compactionSummaryMessage]).length;
-	const preCompactionKeptCount = serializeMessagesToResponsesInput(args.model, preCompactionKeptMessages).length;
+	const preCompactionKeptCount = serializeMessagesToResponsesInput(args.model, preCompactionKeptMessages, {
+		matchLegacyThinking,
+		stoppedReplies,
+	}).length;
 	const tailStartIndex = freshPreambleCount + compactionSummaryCount + preCompactionKeptCount;
 	const tailEndIndex = originalPiReplayInput.length - trailingPreambleCount;
+	// The projection is for comparison only. Preserve Pi's actual live tail verbatim.
+	const aligned = originalIndices;
 	const actualSlice = (start: number, end: number) => cloneResponsesInputSlice(
-		args.payload.input.filter((_, index) => originalIndices[index] >= start && originalIndices[index] < end),
+		args.payload.input.filter((_, index) => aligned[index] >= start && aligned[index] < end),
 	);
 	const actualCompactionSummary = actualSlice(freshPreambleCount, freshPreambleCount + compactionSummaryCount);
 	const actualPreCompactionKeptWindow = actualSlice(freshPreambleCount + compactionSummaryCount, tailStartIndex);
@@ -530,16 +622,6 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 		actualPostCompactionTail,
 	);
 
-	// A window built from Pi's prepared range leaves Pi's kept messages to Pi's own request:
-	// keep them, as Pi sent them, after the window. Older windows already hold them.
-	const replayInput = [
-		...freshPreamble.leadingInput,
-		...compactedWindow,
-		...(args.compactionEntry.details.keptMessagesOutsideWindow ? actualPreCompactionKeptWindow : []),
-		...actualPostCompactionTail,
-		...freshPreamble.trailingInput,
-	];
-
 	return {
 		ok: true,
 		segments: {
@@ -553,12 +635,22 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 			compactedWindow,
 			postCompactionTail,
 			originalPiReplayInput,
-			replayInput,
+			replayInput: [
+				...freshPreamble.leadingInput,
+				...compactedWindow,
+				...actualPostCompactionTail,
+				...freshPreamble.trailingInput,
+			],
 		},
 		rewrittenPayload: {
 			...args.payload,
 			...(freshPreamble.instructions !== undefined ? { instructions: freshPreamble.instructions } : {}),
-			input: [...replayInput],
+			input: [
+				...freshPreamble.leadingInput,
+				...compactedWindow,
+				...actualPostCompactionTail,
+				...freshPreamble.trailingInput,
+			],
 		},
 	};
 }

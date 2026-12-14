@@ -8,7 +8,7 @@ A [pi](https://github.com/nicepkg/pi) extension that upgrades context compaction
 2. **Anthropic Messages API** uses Anthropic's on-demand server-side compaction (beta `compact-2026-09-04`) and replays the signed compaction block.
 3. **All other APIs** (Gemini, etc.) can run pi's built-in compaction with a **dedicated cheaper/faster model**, so summarization doesn't consume quota on your primary model.
 
-Everything fails open — if any step cannot proceed, pi's default compaction takes over.
+Ordinary unsupported compaction paths fall back to Pi. A claimed native operation or an unsafe Responses input instead stops with a warning if it cannot be compacted without losing history.
 
 ## Install
 
@@ -50,6 +50,7 @@ If the file doesn't exist, all defaults apply. The extension never creates this 
   "compactionThinkingLevel": "off",
   "responsesCompactApis": ["openai-responses", "openai-codex-responses"],
   "allowCompactionContinuityBreak": false,
+  "retainedMessageMaxItemTokens": 32768,
 
   // Debug & logging
   "notifyOnLoad": false,
@@ -61,6 +62,22 @@ If the file doesn't exist, all defaults apply. The extension never creates this 
 }
 ```
 
+### Responses input limits (Pi settings.json)
+
+V2 uses `model.contextWindow` as the input bound by default. It does **not** subtract the model's maximum output from that window. If a route enforces a separate, smaller input bound, set `inputLimit` alongside `reserveTokens` in **Pi's active settings.json**, not this extension's config file:
+
+```json
+{
+  "compaction": {
+    "modelOverrides": {
+      "provider/model-id": { "reserveTokens": 220201, "inputLimit": 922000 }
+    }
+  }
+}
+```
+
+The effective limit stays between `contextWindow - reserveTokens` and `contextWindow`, so an override cannot move Pi's compaction threshold earlier. Use positive integer limits and reload after changing settings. Without a separate input limit, Pi retains control of the output allowance.
+
 ### Options reference
 
 | Option | Type | Default | Description |
@@ -70,7 +87,8 @@ If the file doesn't exist, all defaults apply. The extension never creates this 
 | `compactionModel` | `string \| null` | `null` | Model for fallback compaction (non-Responses APIs, or when native compact fails). Format: `"provider/model-id"`, e.g. `"openai/gpt-5.1-mini"`. `null` = let pi use the current chat model. |
 | `compactionThinkingLevel` | `string` | `"off"` | Thinking level for the fallback compaction model. One of: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
 | `responsesCompactApis` | `string[]` | `["openai-responses", "openai-codex-responses"]` | Which Responses APIs use native compaction. Can only narrow the built-in set; unknown entries are ignored with a warning. |
-| `allowCompactionContinuityBreak` | `boolean` | `false` | Allow restarting native compaction when the latest session compaction was created by pi's default path (not this extension). Sacrifices opaque-window continuity at that boundary. |
+| `allowCompactionContinuityBreak` | `boolean` | `false` | Allow restarting native compaction even if the latest non-native compaction has no readable summary. This can lose context. It never permits replay of an incompatible native window. |
+| `retainedMessageMaxItemTokens` | `number` | `32768` | Streaming compaction protocol only: a user/developer/system message estimated (JSON length / 4) above this many tokens is not kept beside the compaction blob. codex-rs uses 10000; the higher default keeps a host's long first prompt (for example a ~45 KB task envelope). |
 | `notifyOnLoad` | `boolean` | `false` | Show a notification in the TUI when the extension loads. |
 | `debug` | `boolean` | `false` | Write lifecycle and compaction-event debug artifacts. |
 | `logProviderPayloads` | `boolean` | `false` | Write `before_provider_request` payload artifacts. |
@@ -101,14 +119,21 @@ When pi triggers compaction (`session_before_compact`):
 
 1. **Responses API detected** → run native compaction (V2 or V1 per config):
    - **V2**: streams a request with `compaction_trigger` to `/responses`; the API returns an encrypted compaction blob. Retained user/developer messages + blob form the compacted context.
+   - If the V2 input would exceed the route's input limit, compact the largest fitting complete prefix. Keep the last assistant tool-call group and all its results together after the server checkpoint. A single result too large to replay is retained beside the session in a private, paged JSONL file; the matching result gives the absolute path and reading instructions. Keep these files with the session.
+   - V2 counts the last applicable provider usage plus the unmeasured serialized suffix and framing (the whole request if no usage applies). It estimates that part at 8 and 3.5 characters per token. These are **estimates**, not tokenizer guarantees: sparse loopback fixtures modeled 415,074 input tokens for a fresh prompt and 486,199 with a measured prefix (~8 characters per new token); measured dense ASCII was closer to 4 bytes per token.
+   - If even the lower estimate reaches the input budget, compact before dispatch. Where the estimates straddle the budget, allow one ordinary request rather than prematurely discarding sparse input. This deliberately risks a route refusal; recovery relies on a confirmed refusal before any output, tool effect or billed usage, never on a timeout or HTTP status alone. Only one smaller native prefix recovery is allowed. Measurement leaves the output allowance unchanged. On routes with a separate input limit, inline compaction and replay supply the reserved output allowance only if the incoming request has no ceiling. A limit already set by Pi or the caller is preserved. If there is no safe cut, use a larger model or branch with `/tree` and send smaller parts. Do not repeat completed tool calls.
    - **V1**: POSTs to `/responses/compact`; receives an opaque compacted window.
-   - Both send the messages Pi prepared for compaction (Pi's previous summary or the latest compacted window, then the messages Pi would discard), as the Anthropic path does. Any change an earlier `session_before_compact` handler made to the preparation applies. Pi's kept messages are not sent here; they reach the provider through Pi's own request.
-   - On success, the compacted window is stored and replayed on subsequent requests via `before_provider_request`, followed by Pi's kept messages as Pi sent them. Windows stored by earlier versions already hold the kept messages and replay as before.
+   - If the latest compaction is a readable Pi or Anthropic summary, native compaction starts from the summary and the messages Pi still shows the model. It does not resend the replaced history or the signed Anthropic block.
+   - On success, the compacted window is stored and replayed on subsequent requests via `before_provider_request`.
    - Replay requires the original provider, API and model. If the latest compaction has only the placeholder summary (always V2, or V1 without extracted text), selecting an incompatible model shows a UI warning: only retained messages remain available, and `/tree` can branch from before the first incompatible compaction (branching just before the latest one may leave earlier opaque checkpoints). Warnings are deduplicated per checkpoint and model within the current session; readable summaries do not trigger them. Configured base URLs are not compared for this warning because OAuth can resolve a different endpoint.
 
 2. **Anthropic Messages API** (`anthropic-messages`) → send Pi's own serialized request for the messages Pi would discard, with `compaction: {type: "summarize"}` and the `compact-2026-09-04` beta:
    - The response holds one signed `compaction` block. It is stored in the compaction entry's `details`, keyed by provider, API, model and base URL. Its text is also the entry summary.
-   - Later requests for the same provider and model replace Pi's summary message with the block, verbatim, as the first message. Pi's kept messages stay unchanged.
+   - Later requests for the same provider and model replace Pi's summary message with the block, verbatim, as the first message. Only a first message that starts with exactly Pi's framed summary is replaced; any further parts of it follow the block. Pi's kept messages stay unchanged.
+   - **Managed routes.** A launcher that routes the provider through a per-launch loopback broker registers the extension as `register(pi, undefined, binding)` with `binding = {v: 1, provider, api: "anthropic-messages", model, broker, tag}`, and writes the same binding, for this launch, into `route-mask.json` beside Pi's agent files (`{"forms": [...], "binding": {...}}`). The `tag` (`pbc-route/v1/<64 hex>`, see `src/route-binding.ts`) identifies the upstream route without the broker port, token or session, and replaces the base URL in stored checkpoints, so a new launch on a new port keeps replaying the block. A launch is managed when the mask exists, cannot be checked, or a binding was passed. In a managed launch, blocks are read and written only when the registered binding equals the mask's binding field for field, exactly one registration serves the session, and the binding names the live provider, model and broker; otherwise (no, invalid, stale, unexpected or duplicate binding, a mask without a binding, or auth resolved to another endpoint) Pi's summary is used and no block is stored. Legacy URL checkpoints are not replayed there. Each replay decision of a managed launch is recorded as a content-free `pi-better-compaction.anthropic-replay-decision` session entry (reason code, eight-digit hashes, and whether a request with the beta was sent).
+   - A summary request reuses the tool declarations of the same session's latest live request in the same process. Pi exposes its current declarations only through a live request, so if none was made yet (or it had none) and the summarized history holds tool calls, no summary request is sent: a managed launch cancels the compaction, an ordinary install falls back to the configured or Pi's own compaction. The same happens when the serialized summary request uses a tool that its declarations do not list with an input schema.
+   - A checkpoint is stored under the model its summary request was serialized for.
+   - A stored base URL never keeps its userinfo (`user:password@`), query or fragment: they are replaced by a hash of what was removed (`#pbc-cred-<16 hex>`), so URLs that differ only there stay distinct. Debug artifacts redact URL userinfo and credential-like query parameters.
    - After a switch to another provider or model, Pi's summary is sent instead. A block is never sent to a different provider or model.
    - If the provider rejects a request that carries the block with an HTTP 400 that names the `compaction` block (for example, `invalid signature in compaction block` after an account failover), or with the 400 that refuses `compaction` next to a gateway-added `context_management`, the block is retired for the session. The failed reply is omitted from model context, and Pi resends the turn once with its own summary. Rate limits, 5xx errors and other 400s do not retire the block.
    - Some gateways add `context_management` to every thinking request (CLIProxyAPI does with Claude subscriptions), which Anthropic refuses next to `compaction`. On that specific 400 the summary is requested once more without thinking. Thinking blocks already in the history are still sent, and later turns keep the session's thinking level.
