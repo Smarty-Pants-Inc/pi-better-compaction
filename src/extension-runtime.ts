@@ -99,7 +99,32 @@ type ResponsesCompactOutcome =
 	| { outcome: "success"; compaction: CompactionResult<NativeCompactionDetails> }
 	| { outcome: "aborted" }
 	| { outcome: "blocked" }
-	| { outcome: "failed" };
+	/** `failure` is set when a native compaction was attempted (or due) and did not succeed. */
+	| { outcome: "failed"; failure?: NativeCompactionFailure };
+
+/** Why a native compaction attempt failed, for the fallback record. Content-free. */
+type NativeCompactionFailure = {
+	reason: string;
+	status?: number;
+	/** Shown in the warning only, never recorded: it can hold provider text. */
+	detail?: string;
+};
+
+/** Custom session entry recording that a compaction fell back after a failed native attempt. Content-free. */
+export const COMPACTION_FALLBACK_ENTRY = "pi-better-compaction.compaction-fallback";
+
+export type CompactionFallbackRecord = {
+	v: 1;
+	/** The native failure: `request-failed`, `invalid-response`, `auth-failed`, ... */
+	reason: string;
+	provider: string | null;
+	api: string | null;
+	model: string | null;
+	/** HTTP status of the refused native request, when there was one. */
+	status: number | null;
+	/** What wrote the summary instead: the configured model, the current model, or Pi itself. */
+	via: "configured-model" | "current-model" | "pi-default";
+};
 
 export type ExtensionRuntimeDependencies = {
 	loadExtensionConfig: typeof loadExtensionConfig;
@@ -111,7 +136,10 @@ export type ExtensionRuntimeDependencies = {
 	readRouteMask?: () => RouteMask;
 };
 
-/** Custom session entry recording each Anthropic replay decision of a managed launch. Content-free. */
+/**
+ * Custom session entry recording each Anthropic replay decision of a managed launch, and in
+ * every launch the decline after the provider rejected a block (`rejected-by-provider`). Content-free.
+ */
 export const ANTHROPIC_REPLAY_DECISION_ENTRY = "pi-better-compaction.anthropic-replay-decision";
 
 export type AnthropicReplayDecision = {
@@ -166,11 +194,24 @@ type RuntimeState = {
  */
 const ANTHROPIC_BLOCK_REJECTION = /^400\b[\s\S]*\bcompaction`?\s+block\b/;
 
+/**
+ * The only text a Pi that withholds provider error bodies records for a 400 on
+ * the Anthropic Messages API, for example "Anthropic API error (400)" from Pi
+ * 91bce9c2. Pi adds an owned class after a colon when it knows one (": context
+ * length exceeded"), so this bare form is a 400 Pi could not classify. On a
+ * request that carried the block it is treated as a rejection of the block:
+ * the provider's reason is not available, and the plain summary is always a
+ * valid request, so retiring the block is the safe recovery.
+ */
+const OWNED_BARE_BAD_REQUEST = /^(?:Anthropic API error|Provider request failed) \(400\)$/;
+
+/** Only call for a turn whose request carried a stored compaction block. */
 function isAnthropicBlockRejection(message: AgentMessage): boolean {
 	if (message.role !== "assistant" || message.stopReason !== "error") return false;
 	const errorMessage = message.errorMessage ?? "";
 	const status = Number(/^(\d{3})\b/.exec(errorMessage)?.[1]);
-	return ANTHROPIC_BLOCK_REJECTION.test(errorMessage) || isContextManagementConflict(status, errorMessage);
+	return ANTHROPIC_BLOCK_REJECTION.test(errorMessage) || OWNED_BARE_BAD_REQUEST.test(errorMessage.trim()) ||
+		isContextManagementConflict(status, errorMessage);
 }
 
 /**
@@ -267,6 +308,17 @@ function notifyWarning(ctx: ExtensionContext, message: string): void {
 	if (ctx.hasUI) {
 		ctx.ui.notify(`${EXTENSION_ID}: ${message}`, "warning");
 	}
+}
+
+/** A warning that is never silent: Pi's UI when there is one, otherwise a stderr line. */
+function notifyLoud(ctx: ExtensionContext, message: string): void {
+	if (ctx.hasUI) {
+		notifyWarning(ctx, message);
+		return;
+	}
+	try {
+		process.stderr.write(`${EXTENSION_ID}: warning: ${message}\n`);
+	} catch { /* A closed stderr must not fail the turn or the compaction. */ }
 }
 
 function cloneOpaqueWindow(window: readonly unknown[]): unknown[] {
@@ -393,7 +445,7 @@ async function runResponsesV1Compact(
 			config,
 			ctx,
 		);
-		return compactResult.reason === "aborted" ? { outcome: "aborted" } : { outcome: "failed" };
+		return compactResult.reason === "aborted" ? { outcome: "aborted" } : { outcome: "failed", failure: { reason: compactResult.reason, status: compactResult.status, detail: compactResult.errorMessage } };
 	}
 
 	let details: NativeCompactionDetails;
@@ -422,7 +474,7 @@ async function runResponsesV1Compact(
 			config,
 			ctx,
 		);
-		return { outcome: "failed" };
+		return { outcome: "failed", failure: { reason: "invalid-response" } };
 	}
 
 	const compaction = createNativeCompactionResult({
@@ -627,7 +679,7 @@ async function runResponsesV2Compact(
 			config,
 			ctx,
 		);
-		return v2Result.reason === "aborted" ? { outcome: "aborted" } : { outcome: "failed" };
+		return v2Result.reason === "aborted" ? { outcome: "aborted" } : { outcome: "failed", failure: { reason: v2Result.reason, status: v2Result.status, detail: v2Result.errorMessage } };
 	}
 
 	const { result: v2Result, window: compactedWindow } = fitted;
@@ -662,7 +714,7 @@ async function runResponsesV2Compact(
 			ctx,
 		);
 		if (fitted.split) throw new InputBoundary();
-		return { outcome: "failed" };
+		return { outcome: "failed", failure: { reason: "invalid-response" } };
 	}
 
 	if (fitted.spills.length && !inline) details.spills = fitted.spills;
@@ -819,6 +871,33 @@ function recordReplayDecision(
 	} catch { /* A journal write failure must not change the request. */ }
 }
 
+/**
+ * The decision recorded when the provider rejected a request carrying the block:
+ * from now on the block is declined and Pi's summary goes instead. Unlike the
+ * per-request records, it is written in every launch, managed or not.
+ */
+function rejectedByProviderDecision(
+	ctx: ExtensionContext,
+	state: RuntimeState,
+	compactionEntryId: string,
+): AnthropicReplayDecision {
+	const branchEntries = ctx.sessionManager.getBranch();
+	const entry = branchEntries.find((candidate) => candidate.id === compactionEntryId);
+	const block = entry && isNativeCompactionEntry(entry) ? entry.details.compactedWindow[0] : undefined;
+	const route = resolveAnthropicRoute(ctx, state);
+	return {
+		v: 1,
+		path: "request",
+		decision: "declined",
+		reason: "rejected-by-provider",
+		routeTag: route.ok ? sha8(route.identity.baseUrl) : null,
+		blockSha8: blockSha8(block),
+		// The resend carries Pi's summary, so no compaction beta.
+		beta: false,
+		compactionEntryId,
+	};
+}
+
 /** A non-empty list of tool declarations, each a record with a name. */
 function isToolDeclarationList(value: unknown): value is unknown[] {
 	return Array.isArray(value) && value.length > 0 && value.every((tool) =>
@@ -872,7 +951,7 @@ async function runAnthropicCompact(
 			ctx,
 		);
 		summarizeDecision("declined", "auth-failed", identity);
-		return { outcome: "failed" };
+		return { outcome: "failed", failure: { reason: "auth-failed" } };
 	}
 	if (authLeavesBroker(auth, route.binding)) {
 		writeDebugArtifact("compaction-event", { event: "session_before_compact.anthropic-route-declined", reason: "auth-endpoint" }, config, ctx);
@@ -914,7 +993,7 @@ async function runAnthropicCompact(
 		writeDebugArtifact("compaction-event", { event: "session_before_compact.anthropic-tools-unavailable", reason, ...identity }, config, ctx);
 		notifyWarning(ctx, `Anthropic server compaction skipped: this history has tool calls and no current tool declarations (${reason}); send a message first`);
 		summarizeDecision("declined", "tools-unavailable", identity);
-		return route.binding ? { outcome: "blocked" } : { outcome: "failed" };
+		return route.binding ? { outcome: "blocked" } : { outcome: "failed", failure: { reason: "tools-unavailable" } };
 	}
 
 	let inserted: boolean | undefined;
@@ -948,7 +1027,7 @@ async function runAnthropicCompact(
 		);
 		notifyWarning(ctx, "Anthropic server compaction skipped: the current tool declarations do not cover every tool this history uses");
 		summarizeDecision("declined", "tools-undeclared", identity);
-		return route.binding ? { outcome: "blocked" } : { outcome: "failed" };
+		return route.binding ? { outcome: "blocked" } : { outcome: "failed", failure: { reason: "tools-undeclared" } };
 	}
 	if (omitPriorReplay) {
 		summarizeDecision("declined", "omitted", identity);
@@ -978,10 +1057,10 @@ async function runAnthropicCompact(
 			config,
 			ctx,
 		);
-		if (result.reason !== "aborted") {
-			notifyWarning(ctx, `Anthropic server compaction failed (${result.errorMessage ?? result.reason}); using fallback compaction`);
-		}
-		return result.reason === "aborted" ? { outcome: "aborted" } : { outcome: "failed" };
+		// The fallback reports this failure loudly, in every mode (handleSessionBeforeCompact).
+		return result.reason === "aborted"
+			? { outcome: "aborted" }
+			: { outcome: "failed", failure: { reason: result.reason, status: result.status, detail: result.errorMessage } };
 	}
 
 	// Validate the provider id as received: a padded id never becomes valid by trimming.
@@ -991,8 +1070,7 @@ async function runAnthropicCompact(
 		: undefined;
 	if (route.binding && !messageId) {
 		writeDebugArtifact("compaction-event", { event: "session_before_compact.anthropic-invalid-message-id", ...identity }, config, ctx);
-		notifyWarning(ctx, "Anthropic server compaction returned no valid message id; using fallback compaction");
-		return { outcome: "failed" };
+		return { outcome: "failed", failure: { reason: "invalid-message-id", detail: "Anthropic server compaction returned no valid message id" } };
 	}
 	// The block belongs to the model the request was serialized for, which may not be the live model.
 	const made = { ...identity, model: result.model };
@@ -1111,6 +1189,10 @@ async function handleSessionBeforeCompact(
 		return { cancel: true };
 	}
 
+	// Set when a native compaction was attempted (or due) and failed: whatever
+	// writes the summary instead is then reported and marked, never passed off.
+	let nativeFailure: NativeCompactionFailure | undefined;
+
 	// Branch 1a: Anthropic Messages uses on-demand server-side compaction.
 	if (ctx.model?.api === ANTHROPIC_MESSAGES_API) {
 		const anthropicOutcome = await runAnthropicCompact(event, ctx, config, dependencies, state);
@@ -1120,6 +1202,7 @@ async function handleSessionBeforeCompact(
 		if (anthropicOutcome.outcome === "aborted" || anthropicOutcome.outcome === "blocked") {
 			return { cancel: true };
 		}
+		nativeFailure = anthropicOutcome.failure;
 		// failed: fall through; the Responses branch declines and the fallback runs.
 	}
 
@@ -1147,6 +1230,7 @@ async function handleSessionBeforeCompact(
 			logAffinityRecovery(ctx, config, AFFINITY_COMPACT_BLOCKED, "error");
 			return { cancel: true };
 		}
+		nativeFailure ??= responsesOutcome.failure;
 		// failed: fall through to the configured-model fallback below.
 	} else {
 		writeDebugArtifact(
@@ -1167,14 +1251,28 @@ async function handleSessionBeforeCompact(
 	if (claimed || (event.reason === "overflow" && event.willRetry && config.compactionVersion === "v2" &&
 		ctx.model && isSupportedApi(ctx.model.api) && config.responsesCompactApis.includes(ctx.model.api))) throw new InputBoundary();
 
-	// Branch 2: run pi's native compaction method with the configured model.
+	// Branch 2: run pi's native compaction method with the configured model. After a
+	// failed native attempt, the current model writes it when no other model is
+	// configured, so the result can carry the fallback mark (Pi's own path cannot).
 	const fallback = await dependencies.runNativeFallbackCompaction({
 		ctx,
 		event,
 		config,
 		sessionId: getSessionId(ctx),
+		...(nativeFailure ? { currentModel: { thinkingLevel: state.getThinkingLevel?.() } } : {}),
 	});
 	if (fallback.ok) {
+		if (nativeFailure) {
+			const via = fallback.viaCurrentModel ? "current-model" : "configured-model";
+			reportCompactionFallback(ctx, state, nativeFailure, via, `${fallback.model.provider}/${fallback.model.id}`);
+			writeDebugArtifact(
+				"compaction-event",
+				{ event: "session_before_compact.fallback-success", model: fallback.model, usage: fallback.usage, nativeFailure, via },
+				config,
+				ctx,
+			);
+			return { compaction: markFallback(fallback.result, nativeFailure) };
+		}
 		if (ctx.hasUI) {
 			ctx.ui.notify(
 				`${EXTENSION_ID}: compacted with ${fallback.model.provider}/${fallback.model.id} (native method)`,
@@ -1214,12 +1312,51 @@ async function handleSessionBeforeCompact(
 	if (fallback.reason !== "no-model-configured" && fallback.reason !== "same-as-current-model") {
 		notifyWarning(
 			ctx,
-			`compaction model "${fallback.modelSpec}" unusable (${fallback.reason}${fallback.errorMessage ? `: ${fallback.errorMessage}` : ""}); using pi's default compaction`,
+			`compaction model "${fallback.modelSpec ?? ctx.model?.id}" unusable (${fallback.reason}${fallback.errorMessage ? `: ${fallback.errorMessage}` : ""}); using pi's default compaction`,
 		);
+	}
+	if (nativeFailure) {
+		// Pi's own summary follows; it cannot be marked, so the record precedes it.
+		reportCompactionFallback(ctx, state, nativeFailure, "pi-default", "Pi's default compaction");
 	}
 
 	// Branch 3: pi's default native compaction with the current model.
 	return undefined;
+}
+
+/**
+ * A failed native compaction is never passed off as a native one: record a
+ * content-free session entry and warn in every mode (Pi's UI, else stderr).
+ */
+function reportCompactionFallback(
+	ctx: ExtensionContext,
+	state: RuntimeState,
+	failure: NativeCompactionFailure,
+	via: CompactionFallbackRecord["via"],
+	writer: string,
+): void {
+	const record: CompactionFallbackRecord = {
+		v: 1,
+		reason: failure.reason,
+		provider: ctx.model?.provider ?? null,
+		api: ctx.model?.api ?? null,
+		model: ctx.model?.id ?? null,
+		status: typeof failure.status === "number" ? failure.status : null,
+		via,
+	};
+	try {
+		state.record?.(COMPACTION_FALLBACK_ENTRY, record);
+	} catch { /* A journal write failure must not stop the compaction. */ }
+	const cause = failure.detail?.trim() || `${failure.reason}${record.status === null ? "" : ` ${record.status}`}`;
+	notifyLoud(ctx, `native compaction failed (${cause}); this compaction is a local summary by ${writer}, not a native checkpoint`);
+}
+
+/** The fallback's own details, marked so a reader can tell it from a native checkpoint. */
+function markFallback(result: CompactionResult, failure: NativeCompactionFailure): CompactionResult {
+	const details = result.details && typeof result.details === "object" && !Array.isArray(result.details)
+		? result.details as Record<string, unknown>
+		: {};
+	return { ...result, details: { ...details, fallback: true, fallbackReason: failure.reason } };
 }
 
 async function rewriteAnthropicRequest(
@@ -1936,19 +2073,23 @@ export function registerExtensionRuntime(
 			return recoverAnthropicCompactionAffinity(pi, event, ctx, compactionEntryId, dependencies, state);
 		}
 		if (!compactionEntryId || !isAnthropicBlockRejection(event.message)) return undefined;
+		const decision = rejectedByProviderDecision(ctx, state, compactionEntryId);
 		if (!event.messageEntryId) {
 			// ponytail: Pi before 0.87 has no turn_end boundary results, so record the
 			// retirement directly; there, the next prompt recovers instead of a resend.
 			pi.appendEntry(ANTHROPIC_BLOCK_REJECTED_ENTRY, { compactionEntryId });
-			notifyWarning(ctx, "provider rejected the Anthropic compaction block; replaying Pi's summary from now on");
+			pi.appendEntry(ANTHROPIC_REPLAY_DECISION_ENTRY, decision);
+			notifyLoud(ctx, "provider rejected the Anthropic compaction block; replaying Pi's summary from now on");
 			return undefined;
 		}
 		state.resendAfterBlockRejection = true;
-		notifyWarning(ctx, "provider rejected the Anthropic compaction block; resending once with Pi's summary");
+		notifyLoud(ctx, "provider rejected the Anthropic compaction block; resending once with Pi's summary");
 		return {
 			entries: [
 				// Later requests replay Pi's summary instead of the block.
 				{ type: "custom", customType: ANTHROPIC_BLOCK_REJECTED_ENTRY, data: { compactionEntryId } },
+				// Recorded in every launch, managed or not: the block is declined from now on.
+				{ type: "custom", customType: ANTHROPIC_REPLAY_DECISION_ENTRY, data: decision },
 				// Omit the failed reply from model context so the run can resend; the log keeps it.
 				{ type: "context_edit", targetId: event.messageEntryId, replacement: null },
 			],

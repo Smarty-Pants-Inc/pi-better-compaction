@@ -343,7 +343,7 @@ export type AnthropicReplayDeclineReason =
 	| "url-mismatch"
 	| "invalid-block"
 	| "summary-mismatch"
-	| "rejected";
+	| "rejected-by-provider";
 
 export type AnthropicReplayResolution =
 	| { ok: true; replay: AnthropicReplay }
@@ -407,7 +407,7 @@ export function resolveAnthropicReplayDecision(
 				candidate.data.compactionEntryId === entry.id,
 		);
 	return rejected
-		? { ok: false, reason: "rejected", candidate: block, entryId: entry.id }
+		? { ok: false, reason: "rejected-by-provider", candidate: block, entryId: entry.id }
 		: { ok: true, replay: { entry, block } };
 }
 

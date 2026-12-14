@@ -7,7 +7,7 @@ import {
 	executeAnthropicCompaction,
 	parseAnthropicCompactionResponse,
 } from "./anthropic-compaction";
-import { registerExtensionRuntime } from "./extension-runtime";
+import { ANTHROPIC_REPLAY_DECISION_ENTRY, registerExtensionRuntime } from "./extension-runtime";
 import {
 	ANTHROPIC_COMPACTION_STRATEGY,
 	DEFAULT_EXTENSION_CONFIG,
@@ -101,6 +101,13 @@ const AFFINITY_409 = '409 {"type":"error","error":{"type":"invalid_request_error
 /** The error text Pi 0.87 recorded for the rejected block in the smarty-dev#251 proof. */
 const REJECTED_BLOCK_ERROR =
 	'400 {"type":"error","error":{"type":"invalid_request_error","message":"messages.0.content.0: invalid `signature` in `compaction` block"}}';
+
+/** The declined decision recorded once the provider rejected block c1 (BLOCK). */
+const REJECTED_DECISION = {
+	v: 1, path: "request", decision: "declined", reason: "rejected-by-provider",
+	routeTag: expect.stringMatching(/^[0-9a-f]{8}$/), blockSha8: expect.stringMatching(/^[0-9a-f]{8}$/),
+	beta: false, compactionEntryId: "c1",
+};
 
 function rejectedTurn(errorMessage: string) {
 	return {
@@ -617,6 +624,7 @@ describe("runtime", () => {
 		expect(boundary).toEqual({
 			entries: [
 				{ type: "custom", customType: ANTHROPIC_BLOCK_REJECTED_ENTRY, data: { compactionEntryId: "c1" } },
+				{ type: "custom", customType: ANTHROPIC_REPLAY_DECISION_ENTRY, data: REJECTED_DECISION },
 				{ type: "context_edit", targetId: "a1", replacement: null },
 			],
 		});
@@ -710,6 +718,7 @@ describe("runtime", () => {
 		expect(boundary).toEqual({
 			entries: [
 				{ type: "custom", customType: ANTHROPIC_BLOCK_REJECTED_ENTRY, data: { compactionEntryId: "c1" } },
+				{ type: "custom", customType: ANTHROPIC_REPLAY_DECISION_ENTRY, data: REJECTED_DECISION },
 				{ type: "context_edit", targetId: "a1", replacement: null },
 			],
 		});
@@ -734,7 +743,10 @@ describe("runtime", () => {
 		await h.call("before_provider_request", { payload: piPayload() }, h.context(opus, branch));
 		const { messageEntryId: _, ...olderTurnEnd } = turnEnd(REJECTED_BLOCK_ERROR);
 		expect(await h.call("turn_end", olderTurnEnd, h.context(opus, branch))).toBeUndefined();
-		expect(h.appended).toEqual([{ customType: ANTHROPIC_BLOCK_REJECTED_ENTRY, data: { compactionEntryId: "c1" } }]);
+		expect(h.appended).toEqual([
+			{ customType: ANTHROPIC_BLOCK_REJECTED_ENTRY, data: { compactionEntryId: "c1" } },
+			{ customType: ANTHROPIC_REPLAY_DECISION_ENTRY, data: REJECTED_DECISION },
+		]);
 		expect(await h.call("agent_before_settle", {}, h.context(opus, branch))).toBeUndefined();
 	});
 
