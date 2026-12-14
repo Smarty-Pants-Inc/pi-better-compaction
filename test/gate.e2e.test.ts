@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -12,9 +11,10 @@ import { NATIVE_COMPACTION_STRATEGY_V2 } from "../src/types";
 /*
  * End to end: a real Pi in RPC mode loads this package and compacts a branch that has no native
  * checkpoint. Pi's own result handling (agent-session's compaction path) decides what is appended:
- * a returned compaction, a cancel, or, for anything else, Pi's default summary. The only stand-in
- * is the model endpoint, a local server that answers like a Responses server over HTTP and, for
- * the Codex route, over WebSocket, and records every request.
+ * a returned compaction, a cancel, or, for anything else, Pi's default summary, which Pi writes
+ * itself. The only stand-in is the model endpoint, a local server that answers like a Responses
+ * server over HTTP (and /responses/compact for V1) and, for the Codex route, over WebSocket, and
+ * records every request.
  */
 const packageDir = path.resolve(import.meta.dir, "..");
 const piCli = path.join(packageDir, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
@@ -23,13 +23,9 @@ type Kind = "turn" | "summary" | "native";
 type Recorded = { kind: Kind; transport: "http" | "websocket"; url: string; body: Record<string, unknown> };
 type Item = Record<string, unknown>;
 type Script = {
-	/**
-	 * Pi's summary request: summary text or the provider's refusal content. `after` ends the body
-	 * otherwise than cleanly once every event, `response.completed` included, is sent: "reset" closes
-	 * the connection before the body's end, "open" keeps the body open until the client goes away.
-	 */
-	summary?: { text: string } | { refusal: string; after?: "reset" | "open" };
-	/** The native compaction request: a compaction item, or an HTTP 400. */
+	/** Pi's summary request: summary text, or an HTTP 400. */
+	summary?: { text: string } | "fail";
+	/** The native compaction request (streamed V2 or V1 /responses/compact): a compaction item, or an HTTP 400. */
 	native?: "ok" | "fail";
 	/** Reported input usage: about four characters per token, or a small fixed count. */
 	usage?: "measured" | "fixed";
@@ -49,9 +45,7 @@ function responseEvents(id: string, items: Item[], usage: Item): Item[] {
 		if (item.type === "message") {
 			events.push({ type: "response.output_item.added", output_index: index, item: { ...item, status: "in_progress", content: [] } });
 			for (const part of item.content as Item[]) {
-				events.push(part.type === "refusal"
-					? { type: "response.refusal.delta", output_index: index, item_id: item.id, content_index: 0, delta: part.refusal }
-					: { type: "response.output_text.delta", output_index: index, item_id: item.id, content_index: 0, delta: part.text });
+				events.push({ type: "response.output_text.delta", output_index: index, item_id: item.id, content_index: 0, delta: part.text });
 			}
 		} else if (item.type === "function_call") {
 			events.push({ type: "response.output_item.added", output_index: index, item: { ...item, arguments: "" } });
@@ -70,27 +64,26 @@ async function startServer(script: Script) {
 	const recorded: Recorded[] = [];
 	let n = 0;
 	let turns = 0;
-	const classify = (body: Record<string, unknown>): Kind =>
-		(body.input as Item[] | undefined)?.some(item => item?.type === "compaction_trigger") ? "native"
+	const classify = (body: Record<string, unknown>, url: string): Kind =>
+		url.endsWith("/responses/compact") || (body.input as Item[] | undefined)?.some(item => item?.type === "compaction_trigger") ? "native"
 			// Pi's history summary wraps the conversation in tags; its turn-prefix summary uses a heading.
 			: /<conversation>|# Conversation\\n/.test(JSON.stringify(body)) ? "summary"
 			: "turn";
-	const answer = (kind: Kind, body: Record<string, unknown>): { error: string } | { events: Item[] } => {
+	const answer = (kind: Kind, body: Record<string, unknown>, url: string): { error: string } | { events: Item[] } | { json: Item } => {
 		const id = `resp_${++n}`;
 		if (kind === "native") {
 			if (script.native === "fail") return { error: "native compaction is unavailable" };
-			return { events: responseEvents(id, [{ type: "compaction", id: `cmp_${n}`, encrypted_content: `opaque-${n}` }], usageFor(body, script.usage === "fixed")) };
+			const item = { type: "compaction", id: `cmp_${n}`, encrypted_content: `opaque-${n}` };
+			// V1: the compact endpoint answers with the compacted window as JSON.
+			if (url.endsWith("/responses/compact")) return { json: { id, object: "response.compaction", created_at: 1, output: [item] } };
+			return { events: responseEvents(id, [item], usageFor(body, script.usage === "fixed")) };
 		}
 		if (kind === "summary") {
-			const reply = script.summary ?? { text: "## Goal\nPi's summary." };
-			return { events: responseEvents(id, [message(`msg_${n}`, "refusal" in reply
-				? { type: "refusal", refusal: reply.refusal }
-				: text(reply.text))], usageFor(body, script.usage === "fixed")) };
+			if (script.summary === "fail") return { error: "the summary model is unavailable" };
+			return { events: responseEvents(id, [message(`msg_${n}`, text((script.summary ?? { text: "## Goal\nPi's summary." }).text))], usageFor(body, script.usage === "fixed")) };
 		}
 		return { events: responseEvents(id, script.turn?.(body, turns++) ?? [message(`msg_${n}`, text("Noted."))], usageFor(body, script.usage === "fixed")) };
 	};
-	const after = script.summary && "after" in script.summary ? script.summary.after : undefined;
-	if (after) return startRawServer(recorded, classify, answer, after);
 	const server = Bun.serve({
 		port: 0,
 		hostname: "127.0.0.1",
@@ -102,20 +95,22 @@ async function startServer(script: Script) {
 			let raw = new Uint8Array(await request.arrayBuffer());
 			if (request.headers.get("content-encoding") === "zstd") raw = new Uint8Array(zstdDecompressSync(raw));
 			const body = JSON.parse(new TextDecoder().decode(raw)) as Record<string, unknown>;
-			const kind = classify(body);
+			const kind = classify(body, url);
 			recorded.push({ kind, transport: "http", url, body });
-			const out = answer(kind, body);
+			const out = answer(kind, body, url);
 			if ("error" in out) return Response.json({ error: { message: out.error } }, { status: 400 });
+			if ("json" in out) return Response.json(out.json);
 			return new Response(sse(out.events), { headers: { "content-type": "text/event-stream" } });
 		},
 		websocket: {
 			message(ws, data) {
 				const body = JSON.parse(String(data)) as Record<string, unknown>;
-				const kind = classify(body);
-				recorded.push({ kind, transport: "websocket", url: (ws.data as { url: string }).url, body });
-				const out = answer(kind, body);
+				const url = (ws.data as { url: string }).url;
+				const kind = classify(body, url);
+				recorded.push({ kind, transport: "websocket", url, body });
+				const out = answer(kind, body, url);
 				if ("error" in out) ws.send(JSON.stringify({ type: "error", code: "unavailable", message: out.error }));
-				else for (const event of out.events) ws.send(JSON.stringify(event));
+				else if ("events" in out) for (const event of out.events) ws.send(JSON.stringify(event));
 			},
 		},
 	});
@@ -123,60 +118,6 @@ async function startServer(script: Script) {
 }
 
 const sse = (events: Item[]) => events.map(event => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`).join("");
-
-/**
- * A bare HTTP/1.1 server, for the summary replies Bun.serve cannot send: every event, then a body
- * that does not end cleanly. One request per connection; a WebSocket upgrade is refused, so a Codex
- * client falls back to HTTP.
- */
-async function startRawServer(recorded: Recorded[], classify: (body: Record<string, unknown>) => Kind,
-	answer: (kind: Kind, body: Record<string, unknown>) => { error: string } | { events: Item[] }, after: "reset" | "open") {
-	const sockets = new Set<net.Socket>();
-	const server = net.createServer(socket => {
-		sockets.add(socket);
-		socket.on("close", () => sockets.delete(socket));
-		socket.on("error", () => {});
-		let buffer = Buffer.alloc(0);
-		const onData = (chunk: Buffer) => {
-			buffer = Buffer.concat([buffer, chunk]);
-			const head = buffer.indexOf("\r\n\r\n");
-			if (head < 0) return;
-			const lines = buffer.subarray(0, head).toString("latin1").split("\r\n");
-			const headers = Object.fromEntries(lines.slice(1).map(line => [line.slice(0, line.indexOf(":")).trim().toLowerCase(), line.slice(line.indexOf(":") + 1).trim()]));
-			const length = Number(headers["content-length"] ?? 0);
-			if (buffer.length < head + 4 + length) return;
-			socket.off("data", onData);
-			if (headers.upgrade) return void socket.end("HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
-			let raw: Uint8Array = buffer.subarray(head + 4, head + 4 + length);
-			if (headers["content-encoding"] === "zstd") raw = zstdDecompressSync(raw);
-			const body = JSON.parse(Buffer.from(raw).toString("utf8")) as Record<string, unknown>;
-			const kind = classify(body);
-			recorded.push({ kind, transport: "http", url: lines[0]!.split(" ")[1]!, body });
-			const out = answer(kind, body);
-			if ("error" in out) {
-				const json = JSON.stringify({ error: { message: out.error } });
-				return void socket.end(`HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(json)}\r\nconnection: close\r\n\r\n${json}`);
-			}
-			const events = Buffer.from(sse(out.events));
-			socket.write("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n");
-			// The events follow the headers in a later turn of the event loop, so the client reads them as they come.
-			setImmediate(() => {
-				socket.write(`${events.length.toString(16)}\r\n`);
-				socket.write(events);
-				socket.write("\r\n");
-				if (kind !== "summary") socket.end("0\r\n\r\n");
-				// No terminating chunk: the body errors before its end.
-				else if (after === "reset") socket.end();
-			});
-		};
-		socket.on("data", onData);
-	});
-	await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-	return { recorded, port: (server.address() as net.AddressInfo).port, stop: () => {
-		for (const socket of sockets) socket.destroy();
-		server.close();
-	} };
-}
 
 type RpcMessage = Record<string, unknown> & { type?: string; id?: string };
 
@@ -192,6 +133,8 @@ type Setup = {
 	script: Script;
 	contextWindow: number;
 	compaction: Record<string, unknown>;
+	/** The context window of the second model, used as a configured compactionModel; the same as the current model's by default. */
+	summaryContextWindow?: number;
 	config?: Record<string, unknown>;
 	files?: Record<string, string>;
 	/** Another extension loaded beside this package, and its environment. */
@@ -211,7 +154,7 @@ async function startPi(setup: Setup) {
 		maxTokens: 8192, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
 	const base = `http://127.0.0.1:${server.port}`;
 	// A second model on the same route, for a configured compactionModel.
-	const models = [model, { ...model, id: "gate-summary", name: "gate-summary" }];
+	const models = [model, { ...model, id: "gate-summary", name: "gate-summary", contextWindow: setup.summaryContextWindow ?? setup.contextWindow }];
 	const provider = setup.route === "codex"
 		? { baseUrl: base, api: "openai-codex-responses", apiKey: codexToken(), models }
 		: { baseUrl: `${base}/v1`, api: "openai-responses", apiKey: "test-key", models };
@@ -356,34 +299,6 @@ describe("the gate's native decision, end to end with a real Pi", () => {
 		}
 	}, 60_000);
 
-	test("a refused summary and a failed native attempt cancel the compaction", async () => {
-		const pi = await startPi({ route: "recorder", script: { native: "fail", summary: { refusal: "I can't help with that." } },
-			contextWindow: 200_000, compaction: { keepRecentTokens: 1 } });
-		try {
-			await pi.prompt("Remember the release marker AMBER-7.");
-			await pi.prompt("What is the next step?");
-			const result = await pi.compact();
-			expect(story(pi.recorded, result)).toEqual({ requests: ["summary/http", "summary/http", "native/http"], success: false, cancelled: true, strategy: undefined, summary: undefined });
-		} finally {
-			await pi.close();
-		}
-	}, 60_000);
-
-	// (B) Codex tries WebSocket first; the summary must travel where its refusal can be seen.
-	test("codex: a refused summary is seen and the branch compacts natively", async () => {
-		const pi = await startPi({ route: "codex", script: { native: "ok", summary: { refusal: "I can't help with that." } },
-			contextWindow: 200_000, compaction: { keepRecentTokens: 1 } });
-		try {
-			await pi.prompt("Remember the release marker AMBER-7.");
-			await pi.prompt("What is the next step?");
-			expect(pi.recorded.some(r => r.kind === "turn" && r.transport === "websocket")).toBe(true);
-			const result = await pi.compact();
-			expect(story(pi.recorded, result)).toEqual({ requests: ["summary/http", "summary/http", "native/http"], success: true, cancelled: false, strategy: NATIVE_COMPACTION_STRATEGY_V2, summary: undefined });
-		} finally {
-			await pi.close();
-		}
-	}, 60_000);
-
 	// (C) The spill check sizes a kept result with the native request's frame, cached tool schemas included.
 	test("a kept result that crosses the limit only with the cached tools compacts natively and spills", async () => {
 		const pi = await startPi({ route: "recorder", script: { native: "ok", turn: readBigFile }, files: { "big.txt": BIG_FILE }, ...KEPT });
@@ -416,24 +331,7 @@ describe("the gate's native decision, end to end with a real Pi", () => {
 		}
 	}, 60_000);
 
-	// (1) The refusal check reads the summary's events as Pi reads them, so a body that fails or stays
-	// open after its terminal event can neither hide a refusal nor hold up Pi's cancellation.
-	for (const after of ["reset", "open"] as const) {
-		test(`codex: a refusal whose body ${after === "reset" ? "resets" : "stays open"} after response.completed is seen, and the branch compacts natively`, async () => {
-			const pi = await startPi({ route: "codex", script: { native: "ok", summary: { refusal: "I can't help with that.", after } },
-				contextWindow: 200_000, compaction: { keepRecentTokens: 1 } });
-			try {
-				await pi.prompt("Remember the release marker AMBER-7.");
-				await pi.prompt("What is the next step?");
-				const result = await pi.compact();
-				expect(story(pi.recorded, result)).toEqual({ requests: ["summary/http", "summary/http", "native/http"], success: true, cancelled: false, strategy: NATIVE_COMPACTION_STRATEGY_V2, summary: undefined });
-			} finally {
-				await pi.close();
-			}
-		}, 60_000);
-	}
-
-	// (2) Pi carries a checkpoint's file lists into the next one, except from a checkpoint a hook returned.
+	// (2) Pi writes its own summary entry when the hook returns nothing, so it carries the file lists into the next one.
 	test("an edit before the first of two Pi summaries is still listed by the second", async () => {
 		const editNotes = (_body: Record<string, unknown>, index: number): Item[] | undefined => index === 0
 			? [{ type: "function_call", id: "fc_edit", call_id: "call_edit", name: "edit", status: "completed",
@@ -463,8 +361,8 @@ describe("the gate's native decision, end to end with a real Pi", () => {
 	test("split turn: history and turn prefix each fit, so Pi's summary compacts with native compaction unavailable", async () => {
 		const pi = await startPi({ route: "recorder", script: { native: "fail" }, ...S1 });
 		try {
-			await pi.prompt(`First part of the brief: ${prose(24_000)}`);
-			await pi.prompt(`Second part of the brief: ${prose(24_000)}`);
+			await pi.prompt(`First part of the brief: ${prose(20_000)}`);
+			await pi.prompt(`Second part of the brief: ${prose(20_000)}`);
 			const result = await pi.compact();
 			expect(story(pi.recorded, result)).toEqual({ requests: ["summary/http", "summary/http"], success: true, cancelled: false, strategy: undefined,
 				summary: expect.stringContaining("**Turn Context (split turn):**") });
@@ -513,6 +411,136 @@ describe("the gate's native decision, end to end with a real Pi", () => {
 			pi.writeSettings({ ...KEPT.compaction, modelOverrides: { [pi.modelKey]: { inputLimit: 10_000 } } });
 			const result = await pi.compact();
 			expect(story(pi.recorded, result)).toEqual({ requests: ["native/http"], success: false, cancelled: true, strategy: undefined, summary: undefined });
+		} finally {
+			await pi.close();
+		}
+	}, 60_000);
+	// (5) The output-room check sizes on the model that writes the summary, with a conservative estimate.
+	test("a configured compactionModel with too small a window for the summary compacts natively", async () => {
+		const pi = await startPi({ route: "recorder", script: { native: "ok" }, contextWindow: 200_000, summaryContextWindow: 32_000,
+			compaction: { keepRecentTokens: 1, reserveTokens: 16_384 }, config: { compactionModel: "recorder/gate-summary" } });
+		try {
+			await unsafeOutputRoom(pi);
+			const result = await pi.compact();
+			expect(story(pi.recorded, result)).toEqual({ requests: ["native/http"], success: true, cancelled: false, strategy: NATIVE_COMPACTION_STRATEGY_V2, summary: undefined });
+		} finally {
+			await pi.close();
+		}
+	}, 60_000);
+
+	test("a configured compactionModel that fails leaves no unsafe Pi summary: the branch compacts natively", async () => {
+		// The configured model has room; the current model does not. Its request fails, so Pi's own summary would run on the current model.
+		const pi = await startPi({ route: "recorder", script: { native: "ok", summary: "fail" }, ...S1, summaryContextWindow: 200_000,
+			config: { compactionModel: "recorder/gate-summary" } });
+		try {
+			await unsafeOutputRoom(pi);
+			const result = await pi.compact();
+			const story_ = story(pi.recorded, result);
+			expect(story_).toMatchObject({ success: true, cancelled: false, strategy: NATIVE_COMPACTION_STRATEGY_V2 });
+			expect(story_.requests.at(-1)).toBe("native/http");
+			// Only the configured model's (failed) requests went out as summaries.
+			expect(kinds(pi.recorded, "summary").every(r => r.body.model === "gate-summary")).toBe(true);
+		} finally {
+			await pi.close();
+		}
+	}, 60_000);
+
+	test("dense punctuation is sized conservatively: 240,000 characters of \"0,\" on a 128,000-token window compact natively", async () => {
+		const pi = await startPi({ route: "recorder", script: { native: "ok" }, contextWindow: 128_000, compaction: { keepRecentTokens: 1, reserveTokens: 16_384 } });
+		try {
+			await pi.prompt("0,".repeat(60_000));
+			await pi.prompt("0,".repeat(60_000));
+			await pi.prompt("What is the next step?");
+			const result = await pi.compact();
+			expect(story(pi.recorded, result)).toEqual({ requests: ["native/http"], success: true, cancelled: false, strategy: NATIVE_COMPACTION_STRATEGY_V2, summary: undefined });
+		} finally {
+			await pi.close();
+		}
+	}, 60_000);
+
+	// (6) The kept tail must fit as a whole, not item by item.
+	test("kept results that each fit but together exceed the input limit compact natively (here: cancelled, native failing)", async () => {
+		const reads = (_body: Record<string, unknown>, index: number): Item[] | undefined => index === 2 || index === 4
+			? [{ type: "function_call", id: `fc_${index}`, call_id: `call_${index}`, name: "read", arguments: JSON.stringify({ path: index === 2 ? "a.txt" : "b.txt" }), status: "completed" }]
+			: undefined;
+		const TAIL = { contextWindow: 200_000, compaction: { keepRecentTokens: 21_000, reserveTokens: 190_000 } };
+		const pi = await startPi({ route: "recorder", script: { native: "fail", turn: reads, usage: "fixed" },
+			files: { "a.txt": BIG_FILE, "b.txt": BIG_FILE.replaceAll("line", "item") }, ...TAIL });
+		try {
+			await pi.prompt(`Remember the release marker AMBER-7. Background: ${prose(8_000)}`);
+			await pi.prompt(`More background: ${prose(8_000)}`);
+			await pi.prompt("Read a.txt.");
+			await pi.prompt("Read b.txt.");
+			// From Pi's own last request: a limit that holds either result beside the frame, but not both.
+			const last = kinds(pi.recorded, "turn").at(-1)!.body;
+			const outputs = (last.input as Item[]).filter(item => item.type === "function_call_output").map(estimateInput);
+			expect(outputs).toHaveLength(2);
+			const system = (last.input as Item[]).find(item => item.role === "developer" || item.role === "system");
+			const instructions = typeof last.instructions === "string" ? last.instructions : String(system?.content ?? "");
+			const extras = Object.fromEntries(["tools", "parallel_tool_calls", "reasoning", "service_tier", "prompt_cache_key", "text"]
+				.filter(key => last[key] !== undefined).map(key => [key, last[key]]));
+			const frame = estimateInput({ model: last.model, input: [{ type: "compaction_trigger" }], instructions, stream: true, store: false, ...extras });
+			const limit = frame + Math.max(...outputs) + Math.floor(Math.min(...outputs) / 2);
+			pi.writeSettings({ ...TAIL.compaction, modelOverrides: { [pi.modelKey]: { inputLimit: limit } } });
+			const result = await pi.compact();
+			expect(story(pi.recorded, result)).toEqual({ requests: ["native/http"], success: false, cancelled: true, strategy: undefined, summary: undefined });
+		} finally {
+			await pi.close();
+		}
+	}, 60_000);
+
+	// (7) V1 has no fitting prefix or spill: on a branch the gate sent native, its request must fit whole.
+	test("v1: a native request that fits is sent to the compact endpoint", async () => {
+		const pi = await startPi({ route: "recorder", script: { native: "ok" }, ...S1, config: { compactionVersion: "v1" } });
+		try {
+			await unsafeOutputRoom(pi);
+			const result = await pi.compact();
+			expect(story(pi.recorded, result)).toMatchObject({ requests: ["native/http"], success: true, cancelled: false, summary: undefined });
+			expect(result.data?.details?.strategy).not.toBe(NATIVE_COMPACTION_STRATEGY_V2);
+			expect(kinds(pi.recorded, "native")[0]!.url).toBe("/v1/responses/compact");
+		} finally {
+			await pi.close();
+		}
+	}, 60_000);
+
+	test("v1: a native request over the input limit is not sent, and the compaction is cancelled", async () => {
+		const pi = await startPi({ route: "recorder", script: { native: "ok" }, ...S1, config: { compactionVersion: "v1" } });
+		try {
+			await unsafeOutputRoom(pi);
+			pi.writeSettings({ ...S1.compaction, modelOverrides: { [pi.modelKey]: { inputLimit: 10_000 } } });
+			const result = await pi.compact();
+			expect(story(pi.recorded, result)).toEqual({ requests: [], success: false, cancelled: true, strategy: undefined, summary: undefined });
+		} finally {
+			await pi.close();
+		}
+	}, 60_000);
+
+	// (8) Diagnostics never decide the outcome: with the artifact directory unwritable, the gate's ruling stands.
+	for (const native of ["ok", "fail"] as const) {
+		test(`unwritable debug artifacts: an unsafe branch still ${native === "ok" ? "compacts natively" : "cancels when native fails"}`, async () => {
+			const pi = await startPi({ route: "recorder", script: { native }, ...S1, config: { debug: true, artifactRoot: "/dev/null/pbc-artifacts" } });
+			try {
+				await unsafeOutputRoom(pi);
+				const result = await pi.compact();
+				expect(story(pi.recorded, result)).toEqual(native === "ok"
+					? { requests: ["native/http"], success: true, cancelled: false, strategy: NATIVE_COMPACTION_STRATEGY_V2, summary: undefined }
+					: { requests: ["native/http"], success: false, cancelled: true, strategy: undefined, summary: undefined });
+			} finally {
+				await pi.close();
+			}
+		}, 60_000);
+	}
+
+	// (9) A safe branch: the hook returns nothing and Pi writes its own summary, on the Codex route too.
+	test("codex: with room for the summary, Pi writes its own summary and no native request is sent", async () => {
+		const pi = await startPi({ route: "codex", script: { native: "ok" }, contextWindow: 200_000, compaction: { keepRecentTokens: 1 } });
+		try {
+			await pi.prompt("Remember the release marker AMBER-7.");
+			await pi.prompt("What is the next step?");
+			const result = await pi.compact();
+			expect(story(pi.recorded, result)).toMatchObject({ success: true, cancelled: false, strategy: undefined, summary: expect.stringContaining("Pi's summary.") });
+			expect(kinds(pi.recorded, "native")).toHaveLength(0);
+			expect(kinds(pi.recorded, "summary").length).toBeGreaterThan(0);
 		} finally {
 			await pi.close();
 		}

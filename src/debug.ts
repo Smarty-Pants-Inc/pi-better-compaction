@@ -145,7 +145,20 @@ export function writeDebugArtifact(
 	if (!shouldWriteArtifact(kind, settings)) {
 		return undefined;
 	}
+	// A diagnostic never decides an outcome: a failed write is dropped.
+	try {
+		return writeArtifact(kind, data, settings, context);
+	} catch {
+		return undefined;
+	}
+}
 
+function writeArtifact(
+	kind: DebugArtifactKind,
+	data: unknown,
+	settings: ExtensionConfig,
+	context: ArtifactContext,
+): string {
 	const sessionInfo = toSessionInfo(context);
 	const paths = resolveArtifactPaths(settings, context);
 	const targetDir = selectArtifactDirectory(paths, kind);
