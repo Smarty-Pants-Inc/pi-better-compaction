@@ -11,19 +11,39 @@ import type {
 	TurnEndEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { SettingsManager } from "@earendil-works/pi-coding-agent";
-import type { Message } from "@earendil-works/pi-ai";
+import type { Message, OpenAIResponsesCompat } from "@earendil-works/pi-ai";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import {
 	ANTHROPIC_BLOCK_REJECTED_ENTRY,
+	ANTHROPIC_MESSAGE_ID,
 	ANTHROPIC_MESSAGES_API,
+	type AnthropicCompactionBlock,
+	type AnthropicReplay,
 	executeAnthropicCompaction,
 	getAnthropicTools,
+	hasCompactionBeta,
+	hasToolHistory,
+	isAnthropicCompactionBlock,
 	isAnthropicMessagesPayload,
 	isContextManagementConflict,
 	rememberAnthropicTools,
 	replaceSummaryWithBlock,
-	resolveAnthropicReplay,
+	resolveAnthropicReplayDecision,
 } from "./anthropic-compaction";
+import {
+	addRouteRegistration,
+	bindRegistrationSession,
+	countSessionRegistrations,
+	isRouteTagLike,
+	readRouteMask,
+	removeRouteRegistration,
+	type RouteBinding,
+	type RouteMask,
+	type RouteRegistration,
+	sameRouteBinding,
+	sha8,
+	credentialFreeUrl,
+} from "./route-binding";
 import { executeNativeCompaction } from "./compact-client";
 import { executeV2Compaction } from "./compact-client-v2";
 import { loadExtensionConfig } from "./config";
@@ -43,12 +63,12 @@ import { findLatestCompactionEntry, resolveLatestNativeCompactionEntry } from ".
 import { runNativeFallbackCompaction } from "./native-fallback";
 import {
 	alignPrunedInput,
-	collectLiveTailMessages,
 	extractFreshAuthoritativePreamble,
 	rewriteResponsesPayloadWithNativeReplay,
 	serializeLiveTailToResponsesInput,
+	serializeNativeReplayTail,
 } from "./payload-rewrite";
-import { getCompactionRequestExtras, getGrammarTools, rememberRequestContext } from "./request-context-cache";
+import { getCompactionRequestExtras, getHistoryProjection, rememberRequestContext } from "./request-context-cache";
 import { compactFittingPrefix, estimateInput, InputBoundary, inputLimit, refusedBeforeOutput, sizeRequest } from "./fitting-prefix";
 import {
 	isResponsesCompatiblePayload,
@@ -58,7 +78,7 @@ import {
 	resolveNativeCompactionEnvironment,
 	type NativeCompactionRuntime,
 } from "./runtime";
-import { serializeMessagesToCompactRequest, serializeMessagesToResponsesInput, type NativeCompactionRequestBody, type ResponsesInputItem } from "./serializer";
+import { acceptStoppedReplyProjection, clearStoppedReplyProjection, serializeMessagesToCompactRequest, serializeMessagesToResponsesInput, STOPPED_REPLY_PROJECTION_EVENT, type NativeCompactionRequestBody, type ResponsesInputItem } from "./serializer";
 import {
 	ANTHROPIC_COMPACTION_STRATEGY,
 	createNativeCompactionDetails,
@@ -87,10 +107,37 @@ export type ExtensionRuntimeDependencies = {
 	executeV2Compaction: typeof executeV2Compaction;
 	runNativeFallbackCompaction: typeof runNativeFallbackCompaction;
 	executeAnthropicCompaction: typeof executeAnthropicCompaction;
+	/** The launcher's per-launch route mask; default: read beside Pi's agent files. */
+	readRouteMask?: () => RouteMask;
+};
+
+/** Custom session entry recording each Anthropic replay decision of a managed launch. Content-free. */
+export const ANTHROPIC_REPLAY_DECISION_ENTRY = "pi-better-compaction.anthropic-replay-decision";
+
+export type AnthropicReplayDecision = {
+	v: 1;
+	/** `request`: an ordinary provider request; `summarize`: the prior block in a summary request. */
+	path: "request" | "summarize";
+	decision: "inserted" | "declined";
+	reason: string;
+	/** First 8 hex digits of SHA-256 of the live route identity (tag or URL), when one was established. */
+	routeTag: string | null;
+	/** First 8 hex digits of SHA-256 of the candidate block's stored JSON, when there is one. */
+	blockSha8: string | null;
+	/** Whether the request as sent carries the compaction beta. */
+	beta: boolean;
+	compactionEntryId: string | null;
 };
 
 /** Per-registration state shared by the provider request and response hooks. */
 type RuntimeState = {
+	/** This registration in the process-wide registry, with the launcher's binding. */
+	registration?: RouteRegistration;
+	/** Reads the launcher's route mask for this launch (once, on first use). */
+	readRouteMask?: () => RouteMask;
+	routeMask?: RouteMask;
+	/** Append a custom session entry (Pi's appendEntry). */
+	record?: (customType: string, data: unknown) => void;
 	pendingInline?: NativeCompactionDetails;
 	measuring?: boolean;
 	seenRequest?: boolean;
@@ -273,7 +320,7 @@ async function runResponsesV1Compact(
 			...serializeLiveTailToResponsesInput({
 				model: runtime.currentModel,
 				entries: liveTailEntries,
-				grammarTools: getGrammarTools(runtime.model, getSessionId(ctx)),
+				...getHistoryProjection(runtime.model, getSessionId(ctx)),
 			}),
 		];
 		request = {
@@ -298,7 +345,7 @@ async function runResponsesV1Compact(
 					? buildAffinityRetiredSessionMessages(branchEntries, runtime.currentModel)
 					: buildSessionMessages(ctx),
 			instructions,
-			grammarTools: getGrammarTools(runtime.model, getSessionId(ctx)),
+			...getHistoryProjection(runtime.model, getSessionId(ctx)),
 		});
 	} else {
 		writeDebugArtifact(
@@ -421,8 +468,10 @@ async function runResponsesV2Compact(
 	inline?: { history: unknown[]; frame: number; limit: number },
 ): Promise<ResponsesCompactOutcome> {
 	let starts = new Map<number, Message>();
-	// Write grammar-tool calls as Pi sends them, so an inline history aligns and a split tail keeps their type.
-	const grammarTools = getGrammarTools(runtime.model, getSessionId(ctx));
+	// Rebuild history as this session's live requests show it (grammar-tool calls, stopped replies), so an
+	// inline history aligns and a split tail keeps Pi's item types (tracker #25624, #25654).
+	const projection = getHistoryProjection(runtime.model, getSessionId(ctx));
+	const { grammarTools } = projection;
 	const instructions = buildCompactionInstructions(ctx.getSystemPrompt(), event.customInstructions);
 	const latestNativeCompaction = resolveReplayableNativeCompaction(branchEntries, {
 		provider: runtime.provider,
@@ -438,51 +487,71 @@ async function runResponsesV2Compact(
 
 	let requestSource: "session-context" | "non-native-session-context" | "latest-native-replay";
 	let request: NativeCompactionRequestBody;
-	if (latestNativeCompaction.ok) {
-		requestSource = "latest-native-replay";
-		const { entry, index } = latestNativeCompaction;
-		const from = entry.details.keepResponse ? branchEntries.findIndex(item => item.id === entry.firstKeptEntryId) : index + 1;
-		if (from < 0) throw new InputBoundary();
-		const live = collectLiveTailMessages(branchEntries.slice(from).filter(item => item.id !== entry.id));
-		const tail = serializeMessagesToResponsesInput(runtime.currentModel, live, { messageStarts: starts, grammarTools });
-		const previous = cloneOpaqueWindow(entry.details.compactedWindow) as ResponsesInputItem[];
-		starts = new Map([...starts].map(([i, message]) => [previous.length + i, message]));
-		request = { model: runtime.currentModel.id, input: [...previous, ...tail], instructions };
-	} else if (
-		latestNativeCompaction.reason === "no-compaction" ||
-		latestNativeCompaction.reason === "affinity-retired" ||
-		canCompactFromSummary(latestNativeCompaction.latestCompaction) ||
-		(latestNativeCompaction.reason === "latest-compaction-not-native" && config.allowCompactionContinuityBreak)
-	) {
-		requestSource =
-			latestNativeCompaction.reason === "no-compaction" ? "session-context" : "non-native-session-context";
-		request = serializeMessagesToCompactRequest({
-			model: runtime.currentModel,
-			messages: latestNativeCompaction.reason === "affinity-retired"
-				? buildAffinityRetiredSessionMessages(branchEntries, runtime.currentModel)
-				: buildSessionMessages(ctx),
-			instructions,
-			messageStarts: starts,
-			grammarTools,
-		});
-	} else {
+	// One projection for every rebuild: grammar-tool calls and stopped replies as this session's requests show them.
+	const build = (stoppedReplies: boolean): NativeCompactionRequestBody | undefined => {
+		starts = new Map<number, Message>();
+		if (latestNativeCompaction.ok) {
+			requestSource = "latest-native-replay";
+			const { entry } = latestNativeCompaction;
+			// The live tail from the same whole-history projection replay verifies, numbered as Pi numbers it.
+			// Pi keeps section updates in place only when the model takes mid-conversation system messages
+			// (pi-ai openai-responses getCompat); otherwise it folds them into the leading prompt.
+			const compat = runtime.currentModel.compat as OpenAIResponsesCompat | undefined;
+			const tail = serializeNativeReplayTail({
+				model: runtime.currentModel, branchEntries, compactionEntry: entry, grammarTools, stoppedReplies,
+				sectionUpdates: !!inline && compat?.supportsMidConvoSystemMessages === true, messageStarts: starts,
+			});
+			// The checkpoint's boundary or first kept entry is gone: never send an unverifiable inline history.
+			if (!tail) {
+				if (inline) throw new InputBoundary();
+				return undefined;
+			}
+			const previous = cloneOpaqueWindow(entry.details.compactedWindow) as ResponsesInputItem[];
+			starts = new Map([...starts].map(([i, message]) => [previous.length + i, message]));
+			return { model: runtime.currentModel.id, input: [...previous, ...tail], instructions };
+		}
+		if (
+			latestNativeCompaction.reason === "no-compaction" ||
+			latestNativeCompaction.reason === "affinity-retired" ||
+			canCompactFromSummary(latestNativeCompaction.latestCompaction) ||
+			(latestNativeCompaction.reason === "latest-compaction-not-native" && config.allowCompactionContinuityBreak)
+		) {
+			requestSource =
+				latestNativeCompaction.reason === "no-compaction" ? "session-context" : "non-native-session-context";
+			return serializeMessagesToCompactRequest({
+				model: runtime.currentModel,
+				messages: latestNativeCompaction.reason === "affinity-retired"
+					? buildAffinityRetiredSessionMessages(branchEntries, runtime.currentModel)
+					: buildSessionMessages(ctx),
+				instructions,
+				messageStarts: starts,
+				grammarTools,
+				stoppedReplies,
+			});
+		}
+		return undefined;
+	};
+	const built = build(projection.stoppedReplies);
+	if (!built) {
 		writeDebugArtifact(
 			"compaction-event",
 			{
 				event: "session_before_compact.v2-compact-skip",
-				reason: latestNativeCompaction.reason,
+				reason: latestNativeCompaction.ok ? undefined : latestNativeCompaction.reason,
 				provider: runtime.provider,
 				api: runtime.api,
 				model: runtime.model,
 				baseUrl: runtime.baseUrl,
-				latestCompactionIndex: latestNativeCompaction.latestCompactionIndex,
-				latestCompactionIdentity: getCompactionIdentityDebugInfo(latestNativeCompaction.latestCompaction),
+				latestCompactionIndex: latestNativeCompaction.ok ? undefined : latestNativeCompaction.latestCompactionIndex,
+				latestCompactionIdentity: latestNativeCompaction.ok ? undefined : getCompactionIdentityDebugInfo(latestNativeCompaction.latestCompaction),
 			},
 			config,
 			ctx,
 		);
 		return { outcome: "failed" };
 	}
+	request = built;
+	requestSource = requestSource!;
 
 	const extras = getCompactionRequestExtras(runtime.model, getSessionId(ctx));
 	if (extras) {
@@ -492,7 +561,12 @@ async function runResponsesV2Compact(
 	if (inline) {
 		// Never replace history we cannot reconcile with the host. Keep the
 		// provider's actual projected outputs, including any retained spill paths.
-		if (!alignPrunedInput(inline.history, request.input)) throw new InputBoundary();
+		// A session not yet known to show stopped replies may still do so: try the other projection too.
+		if (!alignPrunedInput(inline.history, request.input)) {
+			const other = build(!projection.stoppedReplies);
+			if (!other || !alignPrunedInput(inline.history, other.input)) throw new InputBoundary();
+			request = { ...other, ...(extras ?? {}) };
+		}
 		request.input = inline.history as ResponsesInputItem[];
 	}
 	const limit = inline?.limit ?? routeInputLimit(ctx, runtime, event.preparation.settings?.reserveTokens);
@@ -500,7 +574,7 @@ async function runResponsesV2Compact(
 	// before_provider_request hook. Do not replay a previously uncertain
 	// send through this earlier path, including after a session reopen.
 	if (event.reason === "threshold" &&
-		sizeRequest({ ...request }, runtime.currentModel, branchEntries, true, limit).action === "block") {
+		sizeRequest({ ...request }, runtime.currentModel, branchEntries, true, limit, projection.stoppedReplies).action === "block") {
 		throw new InputBoundary();
 	}
 	let recovery = false;
@@ -615,13 +689,131 @@ async function runResponsesV2Compact(
 	return { outcome: "success", compaction };
 }
 
-function getAnthropicIdentity(ctx: ExtensionContext): NativeCompactionIdentity | undefined {
+type AnthropicRoute =
+	| { ok: true; identity: NativeCompactionIdentity; binding?: RouteBinding }
+	| { ok: false; reason: string };
+
+function launchRouteMask(state: RuntimeState): RouteMask {
+	if (!state.routeMask) {
+		try {
+			state.routeMask = (state.readRouteMask ?? readRouteMask)();
+		} catch {
+			// A mask that cannot be checked never makes the launch unmanaged.
+			state.routeMask = { kind: "unreadable" };
+		}
+	}
+	return state.routeMask;
+}
+
+function isManagedLaunch(state: RuntimeState): boolean {
+	const bound = !!state.registration && state.registration.binding.kind !== "none";
+	return bound || launchRouteMask(state).kind !== "absent";
+}
+
+/**
+ * The identity a checkpoint is stored under and replayed by, or why there is none.
+ *
+ * - Unmanaged launch (no route mask, no binding): the normalized base URL, with
+ *   any userinfo, query or fragment replaced by a hash of it (credentialFreeUrl).
+ * - Managed launch: the binding's route tag, only when the launcher's route mask
+ *   for this launch carries a valid expected binding, the registered binding equals
+ *   it, this is the one current registration for the session, and the binding names
+ *   the live model and broker. Any other managed state (an unreadable mask, no,
+ *   invalid, stale, unexpected or duplicate binding) gets no identity: no signed
+ *   block is read or written.
+ */
+function resolveAnthropicRoute(ctx: ExtensionContext, state: RuntimeState): AnthropicRoute {
 	const model = ctx.model;
 	const baseUrl = normalizeBaseUrl(model?.baseUrl);
 	if (!model || model.api !== ANTHROPIC_MESSAGES_API || !baseUrl) {
-		return undefined;
+		return { ok: false, reason: "not-anthropic" };
 	}
-	return { provider: model.provider, api: model.api, model: model.id, baseUrl };
+	if (!isManagedLaunch(state)) {
+		// A configured URL in the tag namespace could otherwise equal a stored tag.
+		if (isRouteTagLike(baseUrl)) return { ok: false, reason: "not-routable" };
+		return { ok: true, identity: { provider: model.provider, api: model.api, model: model.id, baseUrl: credentialFreeUrl(baseUrl) } };
+	}
+	const mask = launchRouteMask(state);
+	if (mask.kind === "unreadable") return { ok: false, reason: "route-mask-unreadable" };
+	const registration = state.registration;
+	if (!registration || registration.binding.kind === "none") return { ok: false, reason: "no-binding" };
+	if (registration.binding.kind === "invalid") return { ok: false, reason: "invalid-binding" };
+	if (mask.kind !== "present" || mask.expected.kind !== "valid") return { ok: false, reason: "no-expected-binding" };
+	const binding = registration.binding.binding;
+	if (!sameRouteBinding(binding, mask.expected.binding)) return { ok: false, reason: "unexpected-binding" };
+	const sessionId = getSessionId(ctx) ?? "";
+	if (registration.sessionId === undefined) bindRegistrationSession(registration, sessionId);
+	if (registration.sessionId !== sessionId || countSessionRegistrations(sessionId) !== 1) {
+		return { ok: false, reason: "registration-count" };
+	}
+	if (model.provider !== binding.provider || model.api !== binding.api || model.id !== binding.model) {
+		return { ok: false, reason: "binding-model-mismatch" };
+	}
+	if (baseUrl !== binding.broker) return { ok: false, reason: "broker-mismatch" };
+	return { ok: true, identity: { provider: model.provider, api: model.api, model: model.id, baseUrl: binding.tag }, binding };
+}
+
+/** Pi lets resolved auth override the request URL; a bound route must still go to its broker. */
+function authLeavesBroker(auth: unknown, binding: RouteBinding | undefined): boolean {
+	if (!binding) return false;
+	const override = (auth as { baseUrl?: unknown } | undefined)?.baseUrl;
+	return override !== undefined && normalizeBaseUrl(typeof override === "string" ? override : "") !== binding.broker;
+}
+
+function blockSha8(block: unknown): string | null {
+	return isAnthropicCompactionBlock(block) ? sha8(JSON.stringify(block)) : null;
+}
+
+/** The latest compaction's Anthropic block, for correlation only. */
+function latestAnthropicCandidate(branchEntries: readonly SessionEntry[]): { block?: AnthropicCompactionBlock; entryId?: string } {
+	const latest = findLatestCompactionEntry(branchEntries);
+	if (!latest) return {};
+	const block = isNativeCompactionEntry(latest) && latest.details.strategy === ANTHROPIC_COMPACTION_STRATEGY
+		? latest.details.compactedWindow[0]
+		: undefined;
+	return { block: isAnthropicCompactionBlock(block) ? block : undefined, entryId: latest.id };
+}
+
+/**
+ * Record one replay decision. Only managed launches record, and only once the
+ * branch has a compaction to decide about. The record holds no content, no
+ * signature and no header: reason codes, eight-digit hashes and a flag.
+ */
+function recordReplayDecision(
+	state: RuntimeState,
+	branchEntries: readonly SessionEntry[],
+	input: {
+		path: AnthropicReplayDecision["path"];
+		decision: AnthropicReplayDecision["decision"];
+		reason: string;
+		identity?: NativeCompactionIdentity;
+		block?: unknown;
+		entryId?: string;
+		beta: boolean;
+	},
+): void {
+	if (!state.record || !isManagedLaunch(state) || !findLatestCompactionEntry(branchEntries)) return;
+	const fallback = input.block === undefined && input.entryId === undefined ? latestAnthropicCandidate(branchEntries) : {};
+	const data: AnthropicReplayDecision = {
+		v: 1,
+		path: input.path,
+		decision: input.decision,
+		reason: input.reason,
+		routeTag: input.identity ? sha8(input.identity.baseUrl) : null,
+		blockSha8: blockSha8(input.block ?? fallback.block),
+		beta: input.beta,
+		compactionEntryId: input.entryId ?? fallback.entryId ?? null,
+	};
+	try {
+		state.record(ANTHROPIC_REPLAY_DECISION_ENTRY, data);
+	} catch { /* A journal write failure must not change the request. */ }
+}
+
+/** A non-empty list of tool declarations, each a record with a name. */
+function isToolDeclarationList(value: unknown): value is unknown[] {
+	return Array.isArray(value) && value.length > 0 && value.every((tool) =>
+		!!tool && typeof tool === "object" && !Array.isArray(tool) &&
+		typeof (tool as { name?: unknown }).name === "string" && (tool as { name: string }).name.length > 0);
 }
 
 /**
@@ -636,12 +828,27 @@ async function runAnthropicCompact(
 	state: RuntimeState,
 	omitPriorReplay = false,
 ): Promise<ResponsesCompactOutcome> {
-	const identity = getAnthropicIdentity(ctx);
-	if (!identity || !ctx.model) {
+	const branchEntries = ctx.sessionManager.getBranch();
+	// Whether a summary request was sent (the transport got a response), and whether it carried the beta.
+	let sentRequest = false;
+	let sentBeta = false;
+	const summarizeDecision = (
+		decision: AnthropicReplayDecision["decision"],
+		reason: string,
+		identity?: NativeCompactionIdentity,
+		extra: { block?: unknown; entryId?: string } = {},
+	) => recordReplayDecision(state, branchEntries, { path: "summarize", decision, reason, identity, beta: sentBeta, ...extra });
+	const route = resolveAnthropicRoute(ctx, state);
+	if (!route.ok || !ctx.model) {
+		if (!route.ok && route.reason !== "not-anthropic") {
+			writeDebugArtifact("compaction-event", { event: "session_before_compact.anthropic-route-declined", reason: route.reason }, config, ctx);
+			summarizeDecision("declined", route.reason);
+		}
 		return { outcome: "failed" };
 	}
+	const identity = route.identity;
 
-	let auth: { ok: true; apiKey?: string; headers?: Record<string, string | null> } | { ok: false; error: string };
+	let auth: { ok: true; apiKey?: string; headers?: Record<string, string | null>; baseUrl?: string } | { ok: false; error: string };
 	try {
 		auth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model);
 	} catch (error) {
@@ -654,12 +861,18 @@ async function runAnthropicCompact(
 			config,
 			ctx,
 		);
+		summarizeDecision("declined", "auth-failed", identity);
+		return { outcome: "failed" };
+	}
+	if (authLeavesBroker(auth, route.binding)) {
+		writeDebugArtifact("compaction-event", { event: "session_before_compact.anthropic-route-declined", reason: "auth-endpoint" }, config, ctx);
+		summarizeDecision("declined", "auth-endpoint", identity);
 		return { outcome: "failed" };
 	}
 
-	const branchEntries = ctx.sessionManager.getBranch();
 	const previous = findLatestCompactionEntry(branchEntries);
-	const priorReplay = omitPriorReplay ? undefined : resolveAnthropicReplay(branchEntries, identity);
+	const resolution = omitPriorReplay ? undefined : resolveAnthropicReplayDecision(branchEntries, identity);
+	const priorReplay: AnthropicReplay | undefined = resolution?.ok ? resolution.replay : undefined;
 	const messages: AgentMessage[] = [
 		...(previous
 			? [{
@@ -676,6 +889,25 @@ async function runAnthropicCompact(
 		Object.entries(auth.headers ?? {}).filter((header): header is [string, string] => header[1] !== null),
 	);
 
+	// Anthropic reads tool_use history only with declarations, and they must be
+	// the ones Pi projects now. Pi exposes them only through a live request, so
+	// only this session's latest request in this process counts; a copy from an
+	// earlier process can be stale or incomplete. Without current, non-empty
+	// declarations a history with tool calls is not sent: a managed launch cancels
+	// (the launcher's guard then declines), an ordinary install falls back. The
+	// summary request itself is checked once more, as serialized: every tool its
+	// history uses must be declared with an input schema (executeAnthropicCompaction).
+	const live = getAnthropicTools(identity.model, getSessionId(ctx));
+	const tools = isToolDeclarationList(live) ? live : undefined;
+	if (!tools && hasToolHistory(messages)) {
+		const reason = live === undefined ? "no-live-declarations" : "invalid-declarations";
+		writeDebugArtifact("compaction-event", { event: "session_before_compact.anthropic-tools-unavailable", reason, ...identity }, config, ctx);
+		notifyWarning(ctx, `Anthropic server compaction skipped: this history has tool calls and no current tool declarations (${reason}); send a message first`);
+		summarizeDecision("declined", "tools-unavailable", identity);
+		return route.binding ? { outcome: "blocked" } : { outcome: "failed" };
+	}
+
+	let inserted: boolean | undefined;
 	const result = await dependencies.executeAnthropicCompaction({
 		model: ctx.model,
 		apiKey: auth.apiKey,
@@ -683,12 +915,46 @@ async function runAnthropicCompact(
 		systemPrompt: ctx.getSystemPrompt(),
 		messages,
 		priorReplay,
-		tools: getAnthropicTools(identity.model, getSessionId(ctx)),
+		tools,
 		instructions: event.customInstructions,
 		reasoning: state.getThinkingLevel?.(),
 		sessionId: getSessionId(ctx),
 		signal: event.signal,
+		onPriorReplay: (value) => {
+			inserted = value;
+		},
+		onRequest: (payload) => {
+			sentRequest = true;
+			sentBeta = hasCompactionBeta(payload);
+		},
 	});
+	if (!result.ok && result.reason === "tools-undeclared") {
+		// Nothing was sent: the live declarations do not cover the summarized history.
+		writeDebugArtifact(
+			"compaction-event",
+			{ event: "session_before_compact.anthropic-tools-undeclared", undeclaredTools: result.undeclaredTools, ...identity },
+			config,
+			ctx,
+		);
+		notifyWarning(ctx, "Anthropic server compaction skipped: the current tool declarations do not cover every tool this history uses");
+		summarizeDecision("declined", "tools-undeclared", identity);
+		return route.binding ? { outcome: "blocked" } : { outcome: "failed" };
+	}
+	if (omitPriorReplay) {
+		summarizeDecision("declined", "omitted", identity);
+	} else if (!resolution?.ok) {
+		if (resolution) summarizeDecision("declined", resolution.reason, identity, { block: resolution.candidate, entryId: resolution.entryId });
+	} else {
+		const { entry, block } = resolution.replay;
+		// Inserted counts only when the request carrying the block was sent.
+		const sentInserted = inserted === true && sentRequest;
+		summarizeDecision(
+			sentInserted ? "inserted" : "declined",
+			sentInserted ? "ok" : inserted === false ? "leading-summary-mismatch" : "not-sent",
+			identity,
+			{ block, entryId: entry.id },
+		);
+	}
 	if (!result.ok) {
 		writeDebugArtifact(
 			"compaction-event",
@@ -708,11 +974,23 @@ async function runAnthropicCompact(
 		return result.reason === "aborted" ? { outcome: "aborted" } : { outcome: "failed" };
 	}
 
+	// Validate the provider id as received: a padded id never becomes valid by trimming.
+	const rawId = result.messageId;
+	const messageId = typeof rawId === "string" && (route.binding ? ANTHROPIC_MESSAGE_ID.test(rawId) : rawId.length > 0 && rawId === rawId.trim())
+		? rawId
+		: undefined;
+	if (route.binding && !messageId) {
+		writeDebugArtifact("compaction-event", { event: "session_before_compact.anthropic-invalid-message-id", ...identity }, config, ctx);
+		notifyWarning(ctx, "Anthropic server compaction returned no valid message id; using fallback compaction");
+		return { outcome: "failed" };
+	}
+	// The block belongs to the model the request was serialized for, which may not be the live model.
+	const made = { ...identity, model: result.model };
 	const details = createNativeCompactionDetails(
 		{
-			...identity,
+			...made,
 			compactedWindow: [result.block],
-			compactResponseId: result.messageId,
+			compactResponseId: messageId,
 			requestMeta: buildCompactionRequestMeta(event),
 		},
 		ANTHROPIC_COMPACTION_STRATEGY,
@@ -721,9 +999,9 @@ async function runAnthropicCompact(
 		"compaction-event",
 		{
 			event: "session_before_compact.anthropic-compact-success",
-			...identity,
-			compactResponseId: result.messageId,
-			priorBlockReplayed: Boolean(priorReplay),
+			...made,
+			compactResponseId: messageId,
+			priorBlockReplayed: inserted === true,
 			retriedWithoutThinking: Boolean(result.retriedWithoutThinking),
 			summarizedMessages: messages.length,
 			firstKeptEntryId: event.preparation.firstKeptEntryId,
@@ -829,7 +1107,7 @@ async function handleSessionBeforeCompact(
 		if (anthropicOutcome.outcome === "success") {
 			return { compaction: anthropicOutcome.compaction };
 		}
-		if (anthropicOutcome.outcome === "aborted") {
+		if (anthropicOutcome.outcome === "aborted" || anthropicOutcome.outcome === "blocked") {
 			return { cancel: true };
 		}
 		// failed: fall through; the Responses branch declines and the fallback runs.
@@ -934,7 +1212,7 @@ async function handleSessionBeforeCompact(
 	return undefined;
 }
 
-function rewriteAnthropicRequest(
+async function rewriteAnthropicRequest(
 	event: BeforeProviderRequestEvent,
 	ctx: ExtensionContext,
 	config: ExtensionConfig,
@@ -945,17 +1223,50 @@ function rewriteAnthropicRequest(
 		return undefined;
 	}
 	rememberAnthropicTools(payload, getSessionId(ctx));
-
-	const identity = getAnthropicIdentity(ctx);
 	const branchEntries = ctx.sessionManager.getBranch();
-	const replay = identity && payload.model === identity.model
-		? resolveAnthropicReplay(branchEntries, identity)
-		: undefined;
-	if (!replay) {
+
+	const decline = (reason: string, identity?: NativeCompactionIdentity, extra: { block?: unknown; entryId?: string } = {}) => {
+		recordReplayDecision(state, branchEntries, {
+			path: "request", decision: "declined", reason, identity, beta: hasCompactionBeta(payload), ...extra,
+		});
 		return undefined;
+	};
+	const route = resolveAnthropicRoute(ctx, state);
+	if (!route.ok) {
+		return decline(route.reason);
+	}
+	const identity = route.identity;
+	if (payload.model !== identity.model) {
+		return decline("payload-model-mismatch", identity);
+	}
+	const resolution = resolveAnthropicReplayDecision(branchEntries, identity);
+	if (!resolution.ok) {
+		return decline(resolution.reason, identity, { block: resolution.candidate, entryId: resolution.entryId });
+	}
+	const replay = resolution.replay;
+	if (route.binding) {
+		// The signed block goes only where the binding says this route goes.
+		let auth: unknown;
+		try {
+			auth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model!);
+		} catch {
+			auth = undefined;
+		}
+		if (!(auth as { ok?: unknown } | undefined)?.ok || authLeavesBroker(auth, route.binding)) {
+			return decline("auth-endpoint", identity, { block: replay.block, entryId: replay.entry.id });
+		}
 	}
 
 	const rewritten = replaceSummaryWithBlock(payload, replay.entry.summary, replay.block);
+	recordReplayDecision(state, branchEntries, {
+		path: "request",
+		decision: rewritten ? "inserted" : "declined",
+		reason: rewritten ? "ok" : "leading-summary-mismatch",
+		identity,
+		block: replay.block,
+		entryId: replay.entry.id,
+		beta: hasCompactionBeta(rewritten ?? payload),
+	});
 	writeDebugArtifact(
 		"provider-request",
 		{
@@ -1022,6 +1333,8 @@ async function preflight(
 	config: ExtensionConfig,
 	dependencies: ExtensionRuntimeDependencies,
 	state: RuntimeState,
+	// A replay already verified the fresh preamble, including interior section updates it validated.
+	verifiedPreamble?: { leadingInput: unknown[]; trailingInput: unknown[] },
 ) {
 	const model = runtime.currentModel;
 	if (config.compactionVersion !== "v2" || !(model.contextWindow > 0)) return payload;
@@ -1031,7 +1344,8 @@ async function preflight(
 	const limit = cache.get(key) ?? routeInputLimit(ctx, runtime);
 	cache.set(key, limit);
 	try {
-		const { action, tokens: tokensBefore } = sizeRequest(payload, model, branch, !state.seenRequest, limit);
+		const { stoppedReplies } = getHistoryProjection(runtime.model, getSessionId(ctx));
+		const { action, tokens: tokensBefore } = sizeRequest(payload, model, branch, !state.seenRequest, limit, stoppedReplies);
 		state.seenRequest = true;
 		state.measuring = action === "measure";
 		writeDebugArtifact("compaction-event", {
@@ -1041,9 +1355,9 @@ async function preflight(
 			return state.pendingResponsesReplay ? withOutputReserve(payload, runtime, limit) : payload;
 		}
 		if (action === "block") throw new InputBoundary();
-		const preamble = extractFreshAuthoritativePreamble(payload);
+		const preamble = verifiedPreamble ?? extractFreshAuthoritativePreamble(payload);
 		if (!preamble) throw new InputBoundary();
-		const { leadingInput, trailingInput } = preamble;
+		const { leadingInput, trailingInput } = preamble as { leadingInput: ResponsesInputItem[]; trailingInput: ResponsesInputItem[] };
 		const history = payload.input.slice(leadingInput.length, payload.input.length - trailingInput.length);
 		const frame = estimateInput({ ...payload, input: [...leadingInput, ...trailingInput] });
 		const event = {
@@ -1241,7 +1555,9 @@ async function handleBeforeProviderRequest(
 		ctx,
 	);
 
-	return preflight(rewrite.rewrittenPayload, runtime, branchEntries, ctx, config, dependencies, state);
+	return preflight(rewrite.rewrittenPayload, runtime, branchEntries, ctx, config, dependencies, state, {
+		leadingInput: rewrite.segments.freshPreamble, trailingInput: rewrite.segments.trailingPreamble,
+	});
 }
 
 // An opaque window has no recoverable transcript: /compact would make its loss permanent.
@@ -1432,17 +1748,36 @@ async function recoverAnthropicCompactionAffinity(
 	};
 }
 
+/**
+ * @param binding The launcher's immutable route binding for a managed Anthropic
+ *   route (see route-binding.ts). Ordinary installs pass nothing.
+ */
 export function registerExtensionRuntime(
 	pi: ExtensionAPI,
 	dependencies: ExtensionRuntimeDependencies = DEFAULT_DEPENDENCIES,
+	binding?: unknown,
 ): void {
+	const host = pi as unknown as {
+		appendEntry?: (customType: string, data: unknown) => void;
+	};
+	// The route mask belongs to this launch's agent directory, as it was when Pi loaded the extension.
+	const launchEnv = { PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR };
 	const state: RuntimeState = {
 		getThinkingLevel: () => pi.getThinkingLevel?.(),
+		registration: addRouteRegistration(binding),
+		readRouteMask: dependencies.readRouteMask ?? (() => readRouteMask(launchEnv)),
+		record: typeof host.appendEntry === "function" ? (customType, data) => host.appendEntry!(customType, data) : undefined,
 	};
+
+	pi.on("session_shutdown", () => {
+		// This registration no longer serves a session; a reload registers anew.
+		if (state.registration) removeRouteRegistration(state.registration);
+	});
 
 	pi.on("session_start", (_event, ctx) => {
 		state.seenRequest = false;
 		state.inputLimits = undefined;
+		if (state.registration) bindRegistrationSession(state.registration, getSessionId(ctx) ?? "");
 		const { config, source, warnings } = dependencies.loadExtensionConfig();
 		if (!config.enabled) return;
 
@@ -1493,6 +1828,11 @@ export function registerExtensionRuntime(
 		} catch { /* Optional synchronous host query: never disrupt event dispatch. */ }
 	}
 	pi.events?.on?.("pi:private-native-compaction:v1", offer);
+	// The Paperclip Pi driver announces how it shows aborted replies.
+	pi.events?.on?.(STOPPED_REPLY_PROJECTION_EVENT, acceptStoppedReplyProjection);
+	// Per session: the driver announces again at every session start (and at load), so a session never inherits
+	// a projection from an earlier session's extensions.
+	pi.on("session_shutdown", () => clearStoppedReplyProjection());
 	pi.events?.on?.("pi:native-overflow-eligible:v1", offer);
 	pi.on("session_before_compact", async (event, ctx) => {
 		const claimed = claims.get(event.signal);

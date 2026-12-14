@@ -8,7 +8,13 @@ import { clearRequestContextCache } from "./request-context-cache";
 import {
 	createResponsesInputParitySignature,
 	grammarToolsFromPayload,
+	clearStoppedReplyProjection,
+	driverShowsStoppedReplies,
+	projectStoppedReplies,
 	serializeMessagesToResponsesInput,
+	STOPPED_REPLY_PROJECTION_EVENT,
+	STOPPED_REPLY_NOTE,
+	STOPPED_REPLY_TEXT,
 } from "./serializer";
 import {
 	ANTHROPIC_COMPACTION_STRATEGY,
@@ -384,6 +390,7 @@ async function loadHookHarness(options: HookHarnessOptions = {}): Promise<{
 
 	return {
 		offers,
+		sessionShutdown: handlers.get("session_shutdown")!,
 		context: handlers.get("context")!,
 		sessionBeforeCompact,
 		beforeProviderRequest,
@@ -397,6 +404,7 @@ async function loadHookHarness(options: HookHarnessOptions = {}): Promise<{
 afterEach(() => {
 	timestampCounter = 0;
 	clearRequestContextCache();
+	clearStoppedReplyProjection();
 });
 
 function piResponsesInput(messages: Record<string, unknown>[]) {
@@ -1521,7 +1529,7 @@ test.each(["pi:private-native-compaction:v1", "pi:native-overflow-eligible:v1"])
 	},
 );
 
-// smarty-dev#25435: a managed native attempt must not become an ordinary
+// tracker #25435: a managed native attempt must not become an ordinary
 // cancellation or hand off to the configured summary model on failure.
 test.each(["manual", "threshold"])("%s: managed failure is scoped to the invocation", async reason => {
 	const user = createUserEntry("u", "Keep this instruction");
@@ -1895,7 +1903,7 @@ test("Copilot persists resolved OAuth identity and replays compatible signed his
 	expect(JSON.stringify(nextRequest.input.at(-1))).toContain("Also retain this new tail");
 });
 
-// smarty-dev#25624: a Responses model with grammar tools (Pi's codemode) sends those calls as
+// tracker #25624: a Responses model with grammar tools (Pi's codemode) sends those calls as
 // custom_tool_call / custom_tool_call_output. A native checkpoint whose kept window holds such a
 // call must still replay; a mismatch aborts every later request of the session.
 // Pi 1.10 (the pinned 50c8fb1c) also replays every call with status "completed"; 0.87 omits it.
@@ -1944,7 +1952,7 @@ test.each([false, true])("native replay keeps a kept grammar-tool call (custom_t
 	expect(aborted).toBe(false);
 });
 
-// smarty-dev#25624 review (Astra on 4d5ed46f): under input pressure the V2 inline preflight rebuilds
+// tracker #25624 review (on 4d5ed46f): under input pressure the V2 inline preflight rebuilds
 // the live history for compaction. A live grammar-tool call must stay a custom call there too.
 test("input pressure: inline V2 compaction keeps a live grammar-tool call and does not abort", async () => {
 	const model = { ...defaultModel, contextWindow: 4000, maxTokens: 1000, compat: { supportsMidConvoSystemMessages: true } };
@@ -2019,6 +2027,162 @@ test("grammar-tool and namespaced calls serialize exactly as Pi's own Responses 
 	expect(strip(ours)).toEqual(strip(pi));
 });
 
+// tracker #25654: Paperclip's Pi driver installs a context hook (paperclip-pi-driver
+// src/drivers/pi/environment.ts STOPPED_REPLY_EXTENSION) that shows every aborted reply to the
+// model as a "Stopped." assistant reply and drops its stopped-reply notes. A session poisoned by
+// the grammar-tool mismatch (or a Stop after a checkpoint) keeps such aborted replies; replay
+// must still align with what Pi actually sends.
+const stoppedReplyProjection = (messages: Array<Record<string, any>>) => messages
+	.filter((m) => !(m.role === "custom" && m.customType === "paperclip-stopped-reply"))
+	.map((m) => {
+		if (m.role !== "assistant" || m.stopReason !== "aborted") return m;
+		const shown = (m.content ?? []).filter((b: any) => b.type === "text").map((b: any) => b.text).join("").trim();
+		const { errorMessage: _dropped, ...rest } = m;
+		return { ...rest, content: [{ type: "text", text: shown ? `${shown}\n\nStopped.` : "Stopped." }], stopReason: "stop" };
+	});
+
+test.each([false, true])("a session with aborted replies after a grammar-tool checkpoint replays as Paperclip shows it (partial %p)", async (partial) => {
+	const model = { ...defaultModel, compat: { supportsMidConvoSystemMessages: true } };
+	const window = [{ type: "compaction", encrypted_content: "current window" }];
+	const page = createUserEntry("page3", "PAGE 3 text.");
+	const call = createAssistantEntry("call", [
+		createToolCallBlock("call_cm", "codemode", { code: "return paperclip.complete();" }, "ctc_cm"),
+	], model, "toolUse");
+	const result = createToolResultEntry("result", "call_cm|ctc_cm", "codemode", "Completion report accepted.");
+	const checkpoint = {
+		...createCompactionEntry({ id: "checkpoint", firstKeptEntryId: page.id, compactedWindow: window }),
+		systemMessage: { role: "system", content: "", sections: { skills: "<skills>original</skills>" }, timestamp: 1 },
+	};
+	checkpoint.details!.strategy = NATIVE_COMPACTION_STRATEGY_V2;
+	// What the live fault left (TES-4 #31, #33, #34): empty aborted replies, then a new question.
+	const aborted = (id: string) => createAssistantEntry(id, partial ? [createTextBlock("Half an answer")] : [], model, "aborted");
+	const branch = [
+		createUserEntry("page2", "PAGE 2 text."), createAssistantEntry("answer2", [createTextBlock("PAGE 2 RECEIVED", "final_answer")]),
+		page, call, result, checkpoint, aborted("aborted1"),
+		createUserEntry("followup", "Reply with exactly: FOLLOWUP OK"), aborted("aborted2"),
+		createUserEntry("again", "Reply with exactly: FOLLOWUP OK"),
+	];
+	const codemode = { type: "custom", name: "codemode", description: "Run code", format: { type: "grammar", syntax: "lark", definition: "start: /.+/" } };
+	const request = (project: boolean) => {
+		const projection = buildSessionContext(
+			branch.map((entry, i) => ({ ...entry, parentId: branch[i - 1]?.id ?? null })) as never,
+		);
+		const messages = project ? stoppedReplyProjection(projection.messages as never) : projection.messages;
+		const input = convertResponsesMessages(model as never, { messages: convertToLlm(messages as never) } as never,
+			new Set([model.provider]), { ...model.compat, grammarToolInputProperties: new Map([["codemode", "code"]]) } as never);
+		return { model: model.id, tools: [codemode], input };
+	};
+	const { beforeProviderRequest } = await loadHookHarness();
+	let aborted_ = false;
+	const ctx = { ...createContext({ model, branchEntries: branch }), abort: () => { aborted_ = true; } };
+	const payload = request(true);
+	expect(JSON.stringify(payload.input)).toContain("Stopped.");
+	const wire = await beforeProviderRequest({ payload }, ctx) as any;
+	expect(aborted_).toBe(false);
+	const tail = payload.input.slice(payload.input.findIndex((item: any) => JSON.stringify(item).includes("Stopped.")));
+	expect(wire).toEqual({ ...payload, input: [payload.input[0], ...window, ...tail] });
+	// Never-OK guard: a "Stopped." reply the session does not hold is altered history, not a projection.
+	const forged = request(true);
+	forged.input.splice(forged.input.length - 1, 0, { type: "message", role: "assistant", status: "completed", id: "msg_forged",
+		content: [{ type: "output_text", text: "Stopped.", annotations: [] }] } as never);
+	expect(await beforeProviderRequest({ payload: forged }, ctx)).toEqual({ ...forged, input: [] });
+	expect(aborted_).toBe(true);
+});
+
+// tracker #25654 review (on 5b2e8c66): a Stop just before a persisted system-section update shifts
+// the update's offset; the stopped projection must still be tried when the stock preamble cannot be validated.
+test("a Stop right before a moved skills section update still replays", async () => {
+	const { model, branch, window, update } = sectionUpdateReplay(NATIVE_COMPACTION_STRATEGY_V2);
+	branch.splice(branch.indexOf(update), 0, createAssistantEntry("stopped", [createTextBlock("Half")], model, "aborted"));
+	const piPayload = () => {
+		const projection = buildSessionContext(branch.map((entry, i) => ({ ...entry, parentId: branch[i - 1]?.id ?? null })) as never);
+		const input = convertResponsesMessages(model as never,
+			{ messages: convertToLlm(stoppedReplyProjection(projection.messages as never) as never) } as never,
+			new Set([model.provider]), model.compat as never);
+		return { model: model.id, input };
+	};
+	const { beforeProviderRequest } = await loadHookHarness();
+	let aborted = false;
+	const ctx = { ...createContext({ model, branchEntries: branch }), abort: () => { aborted = true; } };
+	const request = piPayload();
+	expect(JSON.stringify(request.input)).toContain("Half\\n\\nStopped.");
+	const wire = await beforeProviderRequest({ payload: request }, ctx) as any;
+	expect(aborted).toBe(false);
+	expect(wire.input).toContainEqual(window[0]);
+	expect(JSON.stringify(wire.input)).not.toContain(NATIVE_COMPACTION_FALLBACK_SUMMARY);
+	expect(JSON.stringify(wire.input)).toContain("Half\\n\\nStopped.");
+});
+
+// Recompaction after a Stop: the request rebuilt from the session shows the stopped reply as Pi did.
+test("a compaction request rebuilt after a Stop carries the stopped reply as the session showed it", async () => {
+	const hooks = await loadHookHarness({
+		v2CompactResult: { ok: true, compactionItem: { type: "compaction", id: "cmp_stop", encrypted_content: "opaque" } },
+	});
+	const model = { ...defaultModel, contextWindow: 30000, maxTokens: 1000 };
+	const branch = [
+		createUserEntry("u", "Write a long report."),
+		createAssistantEntry("stopped", [createTextBlock("Partial report")], model, "aborted"),
+		createUserEntry("next", "Shorter, please."),
+	];
+	const ctx = createContext({ model, branchEntries: branch });
+	const live = convertResponsesMessages(model as never,
+		{ messages: convertToLlm(stoppedReplyProjection(branch.map(toReplayMessage) as never) as never) } as never, new Set([model.provider]));
+	await hooks.beforeProviderRequest({ payload: { model: model.id, input: live } }, ctx);
+	const event = { reason: "manual", signal: new AbortController().signal, preparation: {
+		firstKeptEntryId: "next", tokensBefore: 500, messagesToSummarize: [], turnPrefixMessages: [],
+	} };
+	expect(await hooks.sessionBeforeCompact(event, ctx)).toHaveProperty("compaction");
+	const sent = JSON.stringify((hooks.v2CompactCalls[0]!.request as { input: unknown[] }).input);
+	expect(sent).toContain("Partial report\\n\\nStopped.");
+});
+
+// Input pressure after a Stop: the inline compaction must align with the stopped reply Pi sends.
+test("input pressure with a stopped reply: inline V2 compaction aligns and does not abort", async () => {
+	const model = { ...defaultModel, contextWindow: 4000, maxTokens: 1000 };
+	const override = { inputLimit: 3000, reserveTokens: 1000 };
+	const settings = SettingsManager.inMemory({ compaction: { modelOverrides: { [`${model.provider}/${model.id}`]: override } } });
+	const create = spyOn(SettingsManager, "create").mockReturnValue(settings);
+	try {
+		const compactionItem = { type: "compaction", encrypted_content: "opaque" };
+		const { beforeProviderRequest, v2CompactCalls } = await loadHookHarness({ v2CompactResult: { ok: true, compactionItem } });
+		const reply = createAssistantEntry("a", [createTextBlock("OK")], model);
+		reply.message!.usage = { input: 2899, output: 100, totalTokens: 2999 };
+		const branch = [
+			createUserEntry("seed", "seed"), reply, createUserEntry("long", "Write a long report."),
+			createAssistantEntry("stopped", [createTextBlock("Partial")], model, "aborted"),
+			createUserEntry("next", "continue " + "x".repeat(2000)),
+		];
+		const input = convertResponsesMessages(model as never,
+			{ messages: convertToLlm(stoppedReplyProjection(branch.map(toReplayMessage) as never) as never) } as never, new Set([model.provider]));
+		let aborted = false;
+		const ctx = { ...createContext({ model, branchEntries: branch }), abort: () => { aborted = true; } };
+		const inline = await beforeProviderRequest({ payload: { model: model.id, input } }, ctx) as { input: unknown[] };
+		expect(aborted).toBe(false);
+		expect(v2CompactCalls).toHaveLength(1);
+		expect(inline.input).toContainEqual(compactionItem);
+	} finally {
+		create.mockRestore();
+	}
+});
+
+// The pbc side of the stopped-reply coupling: projectStoppedReplies (used at every rebuild site) must equal the
+// driver's hook, copied above as stoppedReplyProjection. The driver's own test checks its hook against the
+// projectStoppedReplies of the pbc its pack pins (paperclip-integration packages/paperclip-pi-driver/test).
+test("pbc's stopped-reply projection equals the Paperclip driver's hook", () => {
+	const reply = (content: unknown, extra: Record<string, unknown> = {}) =>
+		({ role: "assistant", provider: "openai", api: "openai-responses", model: "m", stopReason: "aborted", errorMessage: "aborted", content, timestamp: 1, ...extra });
+	const messages = [
+		{ role: "user", content: [{ type: "text", text: "Go" }], timestamp: 1 },
+		reply([]), reply([{ type: "text", text: "  Half  " }, { type: "toolCall", id: "c|fc", name: "read", arguments: {} }]),
+		reply(undefined), reply([{ type: "thinking", thinking: "x" }]),
+		{ role: "custom", customType: STOPPED_REPLY_NOTE, content: "note", display: false, timestamp: 1 },
+		{ role: "assistant", provider: "openai", api: "openai-responses", model: "m", stopReason: "stop", content: [{ type: "text", text: "Done" }], timestamp: 1 },
+	];
+	const copy = () => structuredClone(messages);
+	expect(projectStoppedReplies(copy() as never)).toEqual(stoppedReplyProjection(copy() as never) as never);
+	expect(STOPPED_REPLY_TEXT).toBe("Stopped.");
+});
+
 // Review follow-up (on eac36828): with only a tool declaration (no replayed input to identify the grammar
 // property) a call with several properties stays a function call, and its result must be a function output too.
 test("a grammar-tool call that cannot be written as a custom call is never paired with a custom output", () => {
@@ -2033,4 +2197,221 @@ test("a grammar-tool call that cannot be written as a custom call is never paire
 		toReplayMessage(createToolResultEntry("r2", "c2|ctc_c2", "codemode", "2")),
 	] as never, { grammarTools }) as Array<Record<string, unknown>>;
 	expect(single.map((item) => item.type)).toEqual(["custom_tool_call", "custom_tool_call_output"]);
+});
+
+// Review of 2cfaad06, blocker 1: Pi numbers an unsigned reply (a stopped reply) by its
+// position in the WHOLE projected history (msg_pi_N). Under input pressure after a checkpoint, the inline rebuild
+// of the live tail must use the same offsets, keeping exact id alignment.
+test("input pressure after a checkpoint with a stopped reply: the inline rebuild keeps Pi's message ids", async () => {
+	const model = { ...defaultModel, contextWindow: 4000, maxTokens: 1000, compat: { supportsMidConvoSystemMessages: true } };
+	const override = { inputLimit: 3000, reserveTokens: 1000 };
+	const settings = SettingsManager.inMemory({ compaction: { modelOverrides: { [`${model.provider}/${model.id}`]: override } } });
+	const create = spyOn(SettingsManager, "create").mockReturnValue(settings);
+	try {
+		const compactionItem = { type: "compaction", encrypted_content: "opaque-2" };
+		const { beforeProviderRequest, v2CompactCalls } = await loadHookHarness({ v2CompactResult: { ok: true, compactionItem } });
+		const window = [{ type: "compaction", encrypted_content: "current window" }];
+		const page = createUserEntry("page3", "PAGE 3 text.");
+		const call = createAssistantEntry("call", [createToolCallBlock("call_cm", "codemode", { code: "return 1;" }, "ctc_cm")], model, "toolUse");
+		const result = createToolResultEntry("result", "call_cm|ctc_cm", "codemode", "Completion report accepted.");
+		const checkpoint = {
+			...createCompactionEntry({ id: "checkpoint", firstKeptEntryId: page.id, compactedWindow: window }),
+			systemMessage: { role: "system", content: "", sections: { skills: "<skills>original</skills>" }, timestamp: 1 },
+		};
+		checkpoint.details!.strategy = NATIVE_COMPACTION_STRATEGY_V2;
+		const live = createAssistantEntry("live", [createToolCallBlock("call_live", "codemode", { code: "return 2;" }, "ctc_live")], model, "toolUse");
+		live.message!.usage = { input: 2899, output: 100, totalTokens: 2999 };
+		const branch = [
+			createUserEntry("page2", "PAGE 2 text."), createAssistantEntry("answer2", [createTextBlock("PAGE 2 RECEIVED", "final_answer")]),
+			page, call, result, checkpoint,
+			createAssistantEntry("stopped", [], model, "aborted"), createUserEntry("followup", "Reply with exactly: FOLLOWUP OK"),
+			live, createToolResultEntry("live_result", "call_live|ctc_live", "codemode", "Long result " + "x".repeat(2000)),
+		];
+		const codemode = { type: "custom", name: "codemode", description: "Run code", format: { type: "grammar", syntax: "lark", definition: "start: /.+/" } };
+		const projection = buildSessionContext(branch.map((entry, i) => ({ ...entry, parentId: branch[i - 1]?.id ?? null })) as never);
+		const input = convertResponsesMessages(model as never,
+			{ messages: convertToLlm(stoppedReplyProjection(projection.messages as never) as never) } as never,
+			new Set([model.provider]), { ...model.compat, grammarToolInputProperties: new Map([["codemode", "code"]]) } as never);
+		expect(JSON.stringify(input)).toContain("msg_pi_4");
+		let aborted = false;
+		const ctx = { ...createContext({ model, branchEntries: branch }), abort: () => { aborted = true; } };
+		const wire = await beforeProviderRequest({ payload: { model: model.id, input, tools: [codemode] } }, ctx) as { input: unknown[] };
+		expect(aborted).toBe(false);
+		expect(v2CompactCalls).toHaveLength(1);
+		expect(wire.input).toContainEqual(compactionItem);
+	} finally {
+		create.mockRestore();
+	}
+});
+
+// Review of 676401fc, blocker: under input pressure the inline rebuild must number the live tail from the
+// same whole-history projection replay verifies (edits after the checkpoint applied to kept entries, an
+// earlier checkpoint inside the kept range skipped), and keep Pi's section-update mode. Each shape has a stopped
+// reply in the tail, which Pi numbers by its position in the whole history (msg_pi_N).
+async function inlineCompactionAfterCheckpoint(model: TestModel, branch: TestSessionEntry[], idPattern?: RegExp) {
+	const override = { inputLimit: 3000, reserveTokens: 1000 };
+	const settings = SettingsManager.inMemory({ compaction: { modelOverrides: { [`${model.provider}/${model.id}`]: override } } });
+	const create = spyOn(SettingsManager, "create").mockReturnValue(settings);
+	try {
+		const compactionItem = { type: "compaction", encrypted_content: "opaque-inline" };
+		const { beforeProviderRequest, v2CompactCalls } = await loadHookHarness({ v2CompactResult: { ok: true, compactionItem } });
+		const projection = buildSessionContext(branch.map((entry, i) => ({ ...entry, parentId: branch[i - 1]?.id ?? null })) as never);
+		const input = convertResponsesMessages(model as never,
+			{ messages: convertToLlm(stoppedReplyProjection(projection.messages as never) as never) } as never,
+			new Set([model.provider]), model.compat as never);
+		if (idPattern) expect(JSON.stringify(input)).toMatch(idPattern);
+		let aborted = false;
+		const ctx = { ...createContext({ model, branchEntries: branch }), abort: () => { aborted = true; } };
+		const wire = await beforeProviderRequest({ payload: { model: model.id, input } }, ctx) as { input: unknown[] };
+		expect(aborted).toBe(false);
+		expect(v2CompactCalls).toHaveLength(1);
+		expect(wire.input).toContainEqual(compactionItem);
+	} finally {
+		create.mockRestore();
+	}
+}
+const pressuredTail = (model: TestModel) => {
+	const live = createAssistantEntry("live", [createToolCallBlock("call_live", "read", { path: "a.txt" })], model, "toolUse");
+	live.message!.usage = { input: 2899, output: 100, totalTokens: 2999 };
+	return [
+		createAssistantEntry("stopped", [], model, "aborted"), createUserEntry("followup", "Reply with exactly: FOLLOWUP OK"),
+		live, createToolResultEntry("live_result", "call_live|fc_call_live", "read", "Long result " + "x".repeat(2000)),
+	];
+};
+const pressureModel = (compat: Record<string, unknown> = {}) => ({ ...defaultModel, contextWindow: 4000, maxTokens: 1000, compat });
+const v2Checkpoint = (id: string, firstKeptEntryId: string) => {
+	const entry = createCompactionEntry({ id, firstKeptEntryId, compactedWindow: [{ type: "compaction", encrypted_content: `window ${id}` }] });
+	entry.details!.strategy = NATIVE_COMPACTION_STRATEGY_V2;
+	return entry;
+};
+
+test("input pressure after a checkpoint whose kept entry a later edit omits: the inline rebuild keeps Pi's message ids", async () => {
+	const model = pressureModel();
+	const kept = createUserEntry("kept", "Kept question");
+	const omit: TestSessionEntry = { type: "context_edit", id: "omit", timestamp: nextTimestamp(), targetId: kept.id, replacement: null };
+	const branch = [kept, createAssistantEntry("answer", [createTextBlock("Kept answer")]), v2Checkpoint("checkpoint", kept.id),
+		omit, ...pressuredTail(model)];
+	await inlineCompactionAfterCheckpoint(model, branch, /msg_pi_/);
+});
+
+test("input pressure after successive checkpoints keeping the same first entry: the inline rebuild keeps Pi's message ids", async () => {
+	const model = pressureModel();
+	const kept = createUserEntry("kept", "Kept question");
+	const branch = [kept, createAssistantEntry("answer", [createTextBlock("Kept answer")]), v2Checkpoint("first", kept.id),
+		createUserEntry("between", "Between"), createAssistantEntry("between_answer", [createTextBlock("Between answer")]),
+		v2Checkpoint("second", kept.id), ...pressuredTail(model)];
+	await inlineCompactionAfterCheckpoint(model, branch, /msg_pi_/);
+});
+
+test("input pressure after a section update on a model without mid-conversation system messages compacts", async () => {
+	const model = pressureModel({ supportsMidConvoSystemMessages: false });
+	const kept = createUserEntry("kept", "Kept question");
+	const update: TestSessionEntry = { type: "message", id: "update", timestamp: nextTimestamp(),
+		message: { role: "system", content: "", sections: { skills: "<skills>moved</skills>" }, timestamp: 2 } };
+	const checkpoint = { ...v2Checkpoint("checkpoint", kept.id),
+		systemMessage: { role: "system", content: "", sections: { skills: "<skills>original</skills>" }, timestamp: 1 } };
+	const branch = [kept, checkpoint, createUserEntry("prior", "Prior question"),
+		createAssistantEntry("prior_answer", [createTextBlock("Prior answer", "final_answer")]), update, ...pressuredTail(model)];
+	await inlineCompactionAfterCheckpoint(model, branch);
+});
+
+// Review follow-up (on 2cfaad06): after a replay verified an interior section update (moved skills), input
+// pressure must keep that verification; a Stop before the update is the harder shape.
+test("input pressure after a replay with a moved skills update and a Stop compacts instead of aborting", async () => {
+	const base = sectionUpdateReplay(NATIVE_COMPACTION_STRATEGY_V2);
+	const model = { ...base.model, contextWindow: 4000, maxTokens: 1000 };
+	const { branch, update } = base;
+	const answer = branch.find((entry) => entry.id === "answer")!;
+	answer.message = { ...answer.message!, usage: { input: 2899, output: 100, totalTokens: 2999 } };
+	branch.splice(branch.indexOf(update), 0, createAssistantEntry("stopped", [], model, "aborted"));
+	branch[branch.length - 1] = createUserEntry("fresh", "Continue " + "x".repeat(2000));
+	const override = { inputLimit: 3000, reserveTokens: 1000 };
+	const settings = SettingsManager.inMemory({ compaction: { modelOverrides: { [`${model.provider}/${model.id}`]: override } } });
+	const create = spyOn(SettingsManager, "create").mockReturnValue(settings);
+	try {
+		const compactionItem = { type: "compaction", encrypted_content: "opaque-3" };
+		const { beforeProviderRequest, v2CompactCalls } = await loadHookHarness({ v2CompactResult: { ok: true, compactionItem } });
+		const projection = buildSessionContext(branch.map((entry, i) => ({ ...entry, parentId: branch[i - 1]?.id ?? null })) as never);
+		const input = convertResponsesMessages(model as never,
+			{ messages: convertToLlm(stoppedReplyProjection(projection.messages as never) as never) } as never,
+			new Set([model.provider]), model.compat as never);
+		let aborted = false;
+		const ctx = { ...createContext({ model, branchEntries: branch }), abort: () => { aborted = true; } };
+		const wire = await beforeProviderRequest({ payload: { model: model.id, input } }, ctx) as { input: unknown[] };
+		expect(aborted).toBe(false);
+		expect(v2CompactCalls).toHaveLength(1);
+		expect(wire.input).toContainEqual(compactionItem);
+	} finally {
+		create.mockRestore();
+	}
+});
+
+// Review follow-up (on 2cfaad06): Pi sends a stopped reply as an assistant item, so input sizing must count it
+// as a reply, or a large input before a Stop drops out of the measured delta and pressure goes unseen.
+test("input sizing counts a stopped reply, so a large input before a Stop still triggers compaction", async () => {
+	const model = { ...defaultModel, contextWindow: 4000, maxTokens: 1000 };
+	const override = { inputLimit: 3000, reserveTokens: 1000 };
+	const settings = SettingsManager.inMemory({ compaction: { modelOverrides: { [`${model.provider}/${model.id}`]: override } } });
+	const create = spyOn(SettingsManager, "create").mockReturnValue(settings);
+	try {
+		const compactionItem = { type: "compaction", encrypted_content: "opaque-4" };
+		const { beforeProviderRequest, v2CompactCalls } = await loadHookHarness({ v2CompactResult: { ok: true, compactionItem } });
+		const reply = createAssistantEntry("a", [createTextBlock("OK")], model);
+		reply.message!.usage = { input: 2400, output: 100, totalTokens: 2500 };
+		const branch = [
+			createUserEntry("seed", "seed"), reply, createUserEntry("big", "Read this: " + "y".repeat(5000)),
+			createAssistantEntry("stopped", [], model, "aborted"), createUserEntry("short", "Shorter, please."),
+		];
+		const input = convertResponsesMessages(model as never,
+			{ messages: convertToLlm(stoppedReplyProjection(branch.map(toReplayMessage) as never) as never) } as never, new Set([model.provider]));
+		let aborted = false;
+		const ctx = { ...createContext({ model, branchEntries: branch }), abort: () => { aborted = true; } };
+		const wire = await beforeProviderRequest({ payload: { model: model.id, input } }, ctx) as { input: unknown[] } | undefined;
+		expect(aborted).toBe(false);
+		expect(v2CompactCalls).toHaveLength(1);
+		expect(wire?.input).toContainEqual(compactionItem);
+	} finally {
+		create.mockRestore();
+	}
+});
+
+// Review of 676401fc, item 4: an announcement holds for the session it was made in; the driver announces
+// again at every session start, so a later session never inherits an earlier session's projection.
+test("the driver's stopped-reply announcement ends with its session", async () => {
+	const hooks = await loadHookHarness();
+	hooks.offers.get(STOPPED_REPLY_PROJECTION_EVENT)!({ project: stoppedReplyProjection });
+	expect(driverShowsStoppedReplies()).toBe(true);
+	await hooks.sessionShutdown({ type: "session_shutdown" }, createContext({}));
+	expect(driverShowsStoppedReplies()).toBe(false);
+	hooks.offers.get(STOPPED_REPLY_PROJECTION_EVENT)!({ project: stoppedReplyProjection });
+	expect(driverShowsStoppedReplies()).toBe(true);
+});
+
+// Review of 2cfaad06, blocker 2: the driver announces its projection, so an immediate or
+// cold /compact after a Stop (no live request has shown a stopped reply yet) keeps the aborted reply, in both
+// compaction versions, and pbc applies the driver's own function (no wording copied between the repositories).
+test.each(["v1", "v2"] as const)("a cold compaction right after a Stop keeps the stopped reply as the driver shows it (%s)", async (version) => {
+	const reply = { type: "message", role: "assistant", status: "completed", id: "cmp_cold", content: [] };
+	const hooks = await loadHookHarness({
+		config: { compactionVersion: version },
+		v2CompactResult: { ok: true, compactionItem: { type: "compaction", id: "cmp_cold", encrypted_content: "opaque" } },
+		compactResult: { ok: true, status: 200, compactedWindow: [reply], compactResponseId: "resp_cold", createdAt: nextTimestamp(),
+			response: { id: "resp_cold", created_at: nextTimestamp(), output: [reply] } },
+	});
+	// What Paperclip's driver extension emits at load and session start; "Halted." proves pbc uses this exact function.
+	hooks.offers.get(STOPPED_REPLY_PROJECTION_EVENT)!({ project: (messages: Array<Record<string, any>>) =>
+		stoppedReplyProjection(messages).map((m: any) => m.content?.[0]?.text?.endsWith("Stopped.")
+			? { ...m, content: [{ type: "text", text: m.content[0].text.replace(/Stopped\.$/, "Halted.") }] } : m) });
+	const model = { ...defaultModel, contextWindow: 30000, maxTokens: 1000 };
+	const branch = [
+		createUserEntry("u", "Write a long report."),
+		createAssistantEntry("stopped", [createTextBlock("Partial report")], model, "aborted"),
+	];
+	const event = { reason: "manual", signal: new AbortController().signal, preparation: {
+		firstKeptEntryId: "stopped", tokensBefore: 500, messagesToSummarize: [], turnPrefixMessages: [],
+	} };
+	expect(await hooks.sessionBeforeCompact(event, createContext({ model, branchEntries: branch }))).toHaveProperty("compaction");
+	const calls = version === "v2" ? hooks.v2CompactCalls : hooks.compactCalls;
+	const sent = JSON.stringify(calls[0]!.request);
+	expect(sent).toContain("Partial report\\n\\nHalted.");
 });

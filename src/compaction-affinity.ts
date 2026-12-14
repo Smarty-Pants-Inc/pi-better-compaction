@@ -8,7 +8,7 @@ import {
 } from "./details-store";
 import { extractFreshAuthoritativePreamble } from "./payload-rewrite";
 import type { ResponsesCompatibleRequestPayload } from "./runtime";
-import { grammarToolsFromPayload, serializeMessagesToResponsesInput } from "./serializer";
+import { driverShowsStoppedReplies, grammarToolsFromPayload, payloadShowsStoppedReplies, serializeMessagesToResponsesInput } from "./serializer";
 import {
 	NATIVE_COMPACTION_FALLBACK_SUMMARY,
 	NATIVE_COMPACTION_STRATEGY,
@@ -291,6 +291,8 @@ export function buildAffinitySafePayload<TApi extends Api>(
 			...preamble.leadingInput,
 			...serializeMessagesToResponsesInput(model, buildAffinityRetiredSessionMessages(entries, model), {
 				grammarTools: grammarToolsFromPayload(payload),
+				// The driver's announced projection, whatever its wording; a request's own stopped reply otherwise.
+				stoppedReplies: driverShowsStoppedReplies() || payloadShowsStoppedReplies(payload),
 			}),
 			...preamble.trailingInput,
 		],
