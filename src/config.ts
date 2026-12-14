@@ -150,6 +150,8 @@ export function loadExtensionConfig(configPath: string = CONFIG_PATH): LoadedExt
 		resolved.allowCompactionContinuityBreak =
 			toBoolean(raw.allowCompactionContinuityBreak, "allowCompactionContinuityBreak", warnings) ??
 			resolved.allowCompactionContinuityBreak;
+		resolved.responsesNativeNewChains =
+			toBoolean(raw.responsesNativeNewChains, "responsesNativeNewChains", warnings) ?? resolved.responsesNativeNewChains;
 		resolved.notifyOnLoad = toBoolean(raw.notifyOnLoad, "notifyOnLoad", warnings) ?? resolved.notifyOnLoad;
 		resolved.debug = toBoolean(raw.debug, "debug", warnings) ?? resolved.debug;
 		resolved.logProviderPayloads =
