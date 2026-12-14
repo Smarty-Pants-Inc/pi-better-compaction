@@ -4,7 +4,7 @@ import type { Message } from "@earendil-works/pi-ai";
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { ResponsesCompatibleRequestPayload } from "./runtime";
 import type { V2CompactionResult } from "./compact-client-v2";
-import { buildRetainedMessages, buildRetainedMessagesBesideSummary, estimateItemTokens, RETAINED_MESSAGE_TOKEN_BUDGET } from "./retained-messages";
+import { estimateItemTokens, RETAINED_MESSAGE_TOKEN_BUDGET, selectRetainedMessages } from "./retained-messages";
 import type { NativeCompactionRequestBody, ResponsesInputItem } from "./serializer";
 
 // Pi's projection uses four characters per token; pi-ai's no-usage and
@@ -175,6 +175,11 @@ type Plan = {
 	 * retained budget after the protected newest user message and before every other retained message.
 	 */
 	textSummary?: () => Promise<TextSummaryOutcome>;
+	/**
+	 * Input positions of generated summary items, by source: Pi's projected summary message, or the previous
+	 * checkpoint's recorded `textSummaryIndex`. Never inferred from an item's text.
+	 */
+	summaryItems?: ReadonlySet<number>;
 };
 
 export type TextSummaryOutcome = { ok: true; item: ResponsesInputItem; chars: number; summary: string } | { ok: false; reason: string };
@@ -234,6 +239,7 @@ export async function compactFittingPrefix(plan: Plan) {
 	let end = input.length;
 	let tail: ResponsesInputItem[] = [];
 	let retained: unknown[];
+	let sources: number[] = [];
 	let prefix: ResponsesInputItem[] = [];
 	let result: V2CompactionResult;
 	const spills: { toolCallId: string; timestamp: number; index: number }[] = [];
@@ -260,7 +266,15 @@ export async function compactFittingPrefix(plan: Plan) {
 			}
 		}
 		prefix = input.slice(0, end);
-		retained = buildRetainedMessages(prefix, undefined, plan.maxItemTokens);
+		const selection = selectRetainedMessages(prefix, { maxItemTokens: plan.maxItemTokens, summaries: plan.summaryItems });
+		if (!selection.ok) {
+			// The newest instruction cannot be kept: refuse before sending anything rather than commit a window
+			// without it.
+			if (split) throw boundary();
+			return { ok: false as const, failure: { ok: false as const, reason: "protected-message-too-large" as const } };
+		}
+		retained = selection.items;
+		sources = selection.sources;
 		if (split && replayFrame + estimateInput([...retained, ...tail]) >= limit) throw boundary();
 		try {
 			result = await plan.execute({ ...request, input: prefix }, split);
@@ -291,21 +305,28 @@ export async function compactFittingPrefix(plan: Plan) {
 		else {
 			const tokens = estimateItemTokens(outcome.item);
 			const kept = tokens < RETAINED_MESSAGE_TOKEN_BUDGET
-				? buildRetainedMessagesBesideSummary(prefix, tokens, plan.maxItemTokens)
+				? selectRetainedMessages(prefix, {
+					maxItemTokens: plan.maxItemTokens, summaryTokens: tokens, summaries: plan.summaryItems, dropSummaries: true,
+				})
 				: undefined;
-			const candidate = kept && [outcome.item, ...kept, result.compactionItem, ...tail];
+			const candidate = kept?.ok ? [outcome.item, ...kept.items, result.compactionItem, ...tail] : undefined;
 			// Over the budget alone, or no room beside the protected newest user message.
 			if (!candidate) textSummary = { ok: false, reason: "over-budget" };
 			else if (replayFrame + estimateInput(candidate) >= limit) textSummary = { ok: false, reason: "no-room" };
 			else {
-				retained = kept!;
+				retained = (kept as { items: unknown[] }).items;
+				sources = [];
 				window = candidate;
 				textSummary = { ok: true, summary: outcome.summary, chars: outcome.chars, index: 0 };
 			}
 		}
 	}
+	// Where the window's generated summary sits: the new one, or (native-only) an earlier one it still carries as
+	// a retained message, so the next checkpoint knows that item by position, not by its text.
+	let summaryIndex: number | undefined = textSummary?.ok ? textSummary.index : undefined;
+	if (summaryIndex === undefined) sources.forEach((source, at) => { if (plan.summaryItems?.has(source)) summaryIndex = at; });
 	// The items before the live tail: the text summary, if there is one, the retained messages and the opaque item.
 	const items = retained.length + (textSummary?.ok ? 2 : 1);
 	for (const spill of spills) spill.index += items;
-	return { ok: true as const, result, window, retained: retained.length, end, split, spills, textSummary };
+	return { ok: true as const, result, window, retained: retained.length, end, split, spills, textSummary, summaryIndex };
 }

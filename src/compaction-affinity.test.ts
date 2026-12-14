@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { buildSessionContext } from "@earendil-works/pi-coding-agent";
 import { buildAffinityRetiredSessionMessages, buildAffinitySafePayload, canUseAffinityPlainSummary, COMPACTION_AFFINITY_RETIRED_ENTRY, isAffinityRebuildComplete, isCompactionAffinityMissing } from "./compaction-affinity";
+import { createCheckpointSummaryGenerator, type GenerateCheckpointSummary } from "./checkpoint-summary";
 import { registerExtensionRuntime } from "./extension-runtime";
 import { acceptStoppedReplyProjection, clearStoppedReplyProjection, serializeMessagesToResponsesInput } from "./serializer";
 import { DEFAULT_EXTENSION_CONFIG, NATIVE_COMPACTION_FALLBACK_SUMMARY, NATIVE_COMPACTION_STRATEGY, NATIVE_COMPACTION_STRATEGY_V2, createNativeCompactionDetails } from "./types";
@@ -112,7 +113,7 @@ function turnEnd(errorMessage: string, toolResultEntryIds: string[] = []) {
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
 
-function harness(recompact = true, compactionVersion: "v1" | "v2" = "v2", currentModel = model) {
+function harness(recompact = true, compactionVersion: "v1" | "v2" = "v2", currentModel = model, generateCheckpointSummary?: GenerateCheckpointSummary) {
 	const handlers = new Map<string, Handler>();
 	const notes: Array<{ text: string; level: string }> = [];
 	const v1Calls: unknown[] = [];
@@ -139,6 +140,7 @@ function harness(recompact = true, compactionVersion: "v1" | "v2" = "v2", curren
 			},
 			runNativeFallbackCompaction: async () => ({ ok: false, reason: "no-model-configured" }) as never,
 			executeAnthropicCompaction: async () => ({ ok: false, reason: "request-failed" }) as never,
+			...(generateCheckpointSummary ? { generateCheckpointSummary } : {}),
 		},
 	);
 	const context = (branch: unknown[]) => ({
@@ -780,6 +782,64 @@ describe("compaction affinity recovery", () => {
 			expect(h.v2Calls).toHaveLength(2);
 			expect(h.aborts).toHaveLength(0);
 			expect(h.notes.filter((note) => note.level === "warning" && note.text.includes("compaction-affinity-recovery: "))).toHaveLength(2);
+		});
+	}
+
+	// Two Responses checkpoints: no single-summary shortcut, so recovery recompacts the transcript. That V2 call
+	// writes its text summary like any other checkpoint, from the same recovered transcript.
+	for (const summaryFails of [false, true]) {
+		test(`consecutive v2: the recompaction after a 409 ${summaryFails ? "reports a native-only result when its summary fails" : "carries Pi's text summary of the recovered transcript, and the resend replays it"}`, async () => {
+			const runs: Array<{ previousSummary?: string; messages: unknown[] }> = [];
+			const h = harness(true, "v2", model, createCheckpointSummaryGenerator(async (args) => {
+				const preparation = args.event.preparation;
+				runs.push({ previousSummary: preparation.previousSummary, messages: preparation.messagesToSummarize });
+				if (summaryFails) return { ok: false, reason: "compact-failed" };
+				const text = JSON.stringify(preparation.messagesToSummarize);
+				const summary = `RECOVERED SUMMARY: ${["HERON-7", "Biscuit", "middle answer"].filter((fact) => text.includes(fact)).join(", ")}`;
+				return { ok: true, model: { provider: model.provider, id: model.id }, result: { summary, firstKeptEntryId: "failed", tokensBefore: 1, details: {} } } as never;
+			}));
+			const branch: Array<Record<string, any>> = [
+				userEntry("u0", "Remember: the codename is HERON-7."),
+				assistantEntry("a0", "Noted. The cat is called Biscuit."),
+				userEntry("u1", "middle question"),
+				{ ...compactionEntry("c0", [{ role: "user", content: [{ type: "input_text", text: "middle question" }] }, { ...SIGNED, id: "cmp_0", encrypted_content: "gAAAA-old-0" }]), firstKeptEntryId: "u1" },
+				assistantEntry("a1", "middle answer"),
+				userEntry("u2", "latest question"),
+				{ ...compactionEntry("c1", [{ role: "user", content: [{ type: "input_text", text: "latest question" }] }, SIGNED]), firstKeptEntryId: "u2" },
+				userEntry("u3", "next question"),
+			];
+			expect(hasSignedItem(await h.call("before_provider_request", { payload: piPayload(branch) }, branch))).toBe(true);
+			branch.push({ type: "message", id: "failed", message: errorTurn(AFFINITY_409) });
+			const boundary = (await h.call("turn_end", turnEnd(AFFINITY_409), branch)) as { entries: Array<Record<string, any>> };
+			expect(h.v2Calls).toHaveLength(1);
+			// The summary read the recovered transcript, the one the recompaction sent.
+			expect(runs).toHaveLength(1);
+			expect(JSON.stringify(runs[0]!.messages)).toContain("Biscuit");
+			expect(JSON.stringify(runs[0]!.messages)).toContain("middle answer");
+			expect(JSON.stringify(runs[0]!.messages)).not.toContain(NATIVE_COMPACTION_FALLBACK_SUMMARY);
+			const fresh = boundary.entries.find((entry) => entry.type === "compaction")!;
+			const warnings = h.notes.filter((note) => note.text.includes("without a text summary"));
+			if (summaryFails) {
+				expect(fresh.summary).toBe(NATIVE_COMPACTION_FALLBACK_SUMMARY);
+				expect(fresh.details).toMatchObject({ textSummary: false, textSummaryReason: "compact-failed" });
+				expect(warnings.map((note) => note.level)).toEqual(["warning"]);
+				return;
+			}
+			// Before: the placeholder, with neither a summary nor a reason.
+			expect({ summary: fresh.summary, textSummary: fresh.details.textSummary })
+				.toEqual({ summary: "RECOVERED SUMMARY: HERON-7, Biscuit, middle answer", textSummary: true });
+			expect(fresh.details.textSummaryIndex).toBe(0);
+			expect(warnings).toHaveLength(0);
+
+			commit(branch, boundary);
+			expect(await h.call("agent_before_settle", {}, branch)).toEqual({ continue: true });
+			const resend = (await h.call("before_provider_request", { payload: piPayload(branch) }, branch)) as { input: Array<Record<string, any>> };
+			const text = JSON.stringify(resend.input);
+			// The model reads the summary first, then the retained messages and the fresh item; never the retired ones.
+			expect(JSON.stringify(resend.input[1])).toContain("RECOVERED SUMMARY: HERON-7, Biscuit, middle answer");
+			expect(resend.input.at(-1)).toEqual(FRESH);
+			expect(text).not.toContain(SIGNED.encrypted_content);
+			expect(text).not.toContain("gAAAA-old-0");
 		});
 	}
 

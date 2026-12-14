@@ -45,7 +45,9 @@ export type V2CompactionFailureReason =
 	| "no-compaction-output"
 	| "multiple-compaction-outputs"
 	| "stream-parse-error"
-	| "retries-exhausted";
+	| "retries-exhausted"
+	// Not sent: the newest user message cannot be kept beside the checkpoint (fitting-prefix).
+	| "protected-message-too-large";
 
 export type V2CompactionFailure = {
 	ok: false;
