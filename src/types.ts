@@ -67,6 +67,8 @@ export type ExtensionConfig = {
 	 * boundaries, only beyond that budget.
 	 */
 	retainedMessageMaxItemTokens: number;
+	/** Start new native Responses chains. Default false: only a branch whose latest compaction is a native Responses checkpoint stays native; others use Pi's summary. */
+	responsesNativeNewChains: boolean;
 	notifyOnLoad: boolean;
 	debug: boolean;
 	logProviderPayloads: boolean;
@@ -340,6 +342,7 @@ export const DEFAULT_EXTENSION_CONFIG: ExtensionConfig = {
 	responsesCompactApis: [...RESPONSES_COMPACT_CAPABLE_APIS],
 	compactionVersion: "v2",
 	retainedMessageMaxItemTokens: MAX_SINGLE_ITEM_TOKENS,
+	responsesNativeNewChains: false,
 	notifyOnLoad: false,
 	debug: false,
 	logProviderPayloads: false,

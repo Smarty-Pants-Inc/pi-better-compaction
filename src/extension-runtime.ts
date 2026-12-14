@@ -1119,6 +1119,14 @@ async function runAnthropicCompact(
 
 type NativeFailure = "native_refused" | "owner_failed" | "invalid_native_result";
 
+// On a Responses route only a branch whose latest compaction is a native Responses
+// checkpoint continues natively; any other branch compacts with Pi's own summary.
+function usesPiSummary(api: string | undefined, branch: readonly SessionEntry[] | undefined, config: ExtensionConfig): boolean {
+	if (config.responsesNativeNewChains || !api || !isSupportedApi(api)) return false;
+	const latest = findLatestCompactionEntry(branch ?? []);
+	return !isNativeCompactionEntry(latest) || latest.details.strategy === ANTHROPIC_COMPACTION_STRATEGY;
+}
+
 // Own only the managed V2 Responses path. Decide synchronously, before auth or
 // provider work; no event-bus publisher or later handler identifies this attempt.
 function ownsNativeAttempt(event: SessionBeforeCompactEvent, ctx: ExtensionContext, config: ExtensionConfig): boolean {
@@ -1659,6 +1667,7 @@ async function handleBeforeProviderRequest(
 			config,
 			ctx,
 		);
+		if (usesPiSummary(runtime.api, branchEntries, config)) return undefined;
 		const checked = await preflight(payload, runtime, branchEntries, ctx, config, dependencies, state);
 		return checked === payload ? undefined : checked;
 	}
@@ -2021,7 +2030,8 @@ export function registerExtensionRuntime(
 			if (!model?.id || !model.provider || !signal || typeof request.claim !== "function" ||
 				!isSupportedApi(model.api) || !normalizeBaseUrl(model.baseUrl)) return;
 			const { config } = dependencies.loadExtensionConfig();
-			if (!config.enabled || config.compactionVersion !== "v2" || !config.responsesCompactApis.includes(model.api)) return;
+			if (!config.enabled || config.compactionVersion !== "v2" || !config.responsesCompactApis.includes(model.api) ||
+				usesPiSummary(model.api, request.ctx?.sessionManager?.getBranch() ?? request.event?.branchEntries, config)) return;
 			claims.set(signal, config);
 			request.claim();
 		} catch { /* Optional synchronous host query: never disrupt event dispatch. */ }
@@ -2037,7 +2047,9 @@ export function registerExtensionRuntime(
 		const claimed = claims.get(event.signal);
 		claims.delete(event.signal);
 		try {
-			const config = claimed ?? dependencies.loadExtensionConfig().config;
+			const loaded = claimed ?? dependencies.loadExtensionConfig().config;
+			// No native request: compact as if this API were not configured (Pi's summary, or compactionModel).
+			const config = usesPiSummary(ctx.model?.api, ctx.sessionManager.getBranch(), loaded) ? { ...loaded, responsesCompactApis: [] } : loaded;
 			if (ownsNativeAttempt(event, ctx, config)) {
 				if (event.signal.aborted) return { cancel: true };
 				return runOwnedAttempt(event, ctx, dependencies, state, config);

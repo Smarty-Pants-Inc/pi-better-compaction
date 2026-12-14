@@ -151,7 +151,7 @@ function harness(anthropicResult: Record<string, unknown> = { ok: true, block: B
 			appendEntry: (customType: string, data: unknown) => appended.push({ customType, data }),
 		} as never,
 		{
-			loadExtensionConfig: () => ({ config: { ...DEFAULT_EXTENSION_CONFIG }, warnings: [] }),
+			loadExtensionConfig: () => ({ config: { ...DEFAULT_EXTENSION_CONFIG, responsesNativeNewChains: true }, warnings: [] }),
 			executeNativeCompaction: async () => ({ ok: false, reason: "network-error" }) as never,
 			executeV2Compaction: async () => ({ ok: false, reason: "network-error" }) as never,
 			runNativeFallbackCompaction: async () => {
