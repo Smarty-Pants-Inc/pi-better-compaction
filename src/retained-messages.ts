@@ -107,10 +107,11 @@ function truncateUserMessage(item: Record<string, unknown>, maxTokens: number): 
  * messages that fit within the token budget. Items are selected newest-first
  * (reverse order) and returned in their original chronological order.
  *
- * The newest user message is always kept: when it is larger than `maxItemTokens` it is cut to that size,
- * start and end kept around a marked cut, never skipped. Otherwise the model would see, after the checkpoint,
- * an older instruction as the latest one and answer it (tracker #25624 take 3; current codex-rs likewise
- * truncates rather than drops the newest retained message, compact_remote_v2.rs). Other oversized individual
+ * The newest user message is always kept, never skipped. It stays whole while it fits `budget`, even when it
+ * is larger than `maxItemTokens`: Pi re-sends a kept user message unchanged. Only beyond the budget is it cut,
+ * start and end kept around a marked cut. Otherwise the model would see, after the checkpoint, an older
+ * instruction as the latest one and answer it (current codex-rs likewise keeps rather than drops the newest
+ * retained message, truncating only against its budget, compact_remote_v2.rs). Other oversized individual
  * items (> maxItemTokens) are skipped.
  */
 export function buildRetainedMessages(
@@ -127,10 +128,14 @@ export function buildRetainedMessages(
 		if (!isRetainedItem(item)) continue;
 
 		let tokens = estimateItemTokens(item);
-		if (i === newestUser && tokens > Math.min(maxItemTokens, budget)) {
-			item = truncateUserMessage(item as Record<string, unknown>, Math.min(maxItemTokens, budget));
-			tokens = estimateItemTokens(item);
-			if (tokens > budget) continue; // A budget too small for even its frame keeps nothing.
+		// The per-item cap only keeps one large older message from crowding out the rest; the newest user
+		// message stays whole while it fits the budget, and is cut only beyond it.
+		if (i === newestUser) {
+			if (tokens > budget) {
+				item = truncateUserMessage(item as Record<string, unknown>, budget);
+				tokens = estimateItemTokens(item);
+				if (tokens > budget) continue; // A budget too small for even its frame keeps nothing.
+			}
 		} else if (tokens > maxItemTokens) continue;
 
 		retained.push({ index: i, item, tokens });
