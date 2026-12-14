@@ -1,4 +1,5 @@
 import type { ResponsesCompatibleRequestPayload } from "./runtime";
+import { grammarToolsFromPayload, type GrammarTools } from "./serializer";
 
 /**
  * Fields the latest codex_rs CompactionInput accepts beyond model/input/instructions.
@@ -18,6 +19,8 @@ type CachedRequestContext = {
 	model: string;
 	sessionId?: string;
 	extras: CompactionRequestExtras;
+	/** Not sent: how Pi represents grammar-tool calls in this session's requests. */
+	grammarTools: GrammarTools;
 };
 
 let cached: CachedRequestContext | undefined;
@@ -57,10 +60,21 @@ export function rememberRequestContext(payload: ResponsesCompatibleRequestPayloa
 			model: payload.model,
 			sessionId,
 			extras,
+			grammarTools: grammarToolsFromPayload(payload),
 		};
 	} catch {
 		cached = undefined;
 	}
+}
+
+/**
+ * Grammar tools of the latest live request for the same model (and session, when known). A compaction
+ * request rebuilt from the session must write their calls as Pi does; before any request, none are known.
+ */
+export function getGrammarTools(model: string, sessionId?: string): GrammarTools | undefined {
+	if (!cached || cached.model !== model) return undefined;
+	if (cached.sessionId !== undefined && sessionId !== undefined && cached.sessionId !== sessionId) return undefined;
+	return cached.grammarTools;
 }
 
 /** Return cached extras when they were captured for the same model (and session, when known). */

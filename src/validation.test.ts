@@ -1,12 +1,13 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import type { ThinkingContent } from "@earendil-works/pi-ai";
 import { convertResponsesMessages } from "@earendil-works/pi-ai/api/openai-responses-shared";
-import { buildSessionContext, convertToLlm } from "@earendil-works/pi-coding-agent";
+import { buildSessionContext, convertToLlm, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { registerExtensionRuntime } from "./extension-runtime";
 import { inputLimit, refusedBeforeOutput } from "./fitting-prefix";
 import { clearRequestContextCache } from "./request-context-cache";
 import {
 	createResponsesInputParitySignature,
+	grammarToolsFromPayload,
 	serializeMessagesToResponsesInput,
 } from "./serializer";
 import {
@@ -1520,6 +1521,49 @@ test.each(["pi:private-native-compaction:v1", "pi:native-overflow-eligible:v1"])
 	},
 );
 
+// smarty-dev#25435: a managed native attempt must not become an ordinary
+// cancellation or hand off to the configured summary model on failure.
+test.each(["manual", "threshold"])("%s: managed failure is scoped to the invocation", async reason => {
+	const user = createUserEntry("u", "Keep this instruction");
+	const event = { reason, preparation: { firstKeptEntryId: "u", tokensBefore: 10, messagesToSummarize: [], turnPrefixMessages: [] } };
+	let aborts = 0;
+	const ctx = { ...createContext({ branchEntries: [user] }), abort: () => aborts++ };
+	for (const [v2CompactResult, nativeFailure] of [
+		[{ ok: false, reason: "non-2xx", status: 400 }, "native_refused"],
+		[{ ok: false, reason: "no-compaction-output" }, "invalid_native_result"],
+		[{ ok: true, compactionItem: { type: "compaction", encrypted_content: "opaque" } }, "invalid_native_result"],
+		[{ ok: true, compactionItem: { type: "compaction", id: "cmp", encrypted_content: " " } }, "invalid_native_result"],
+	] as const) {
+		const hooks = await loadHookHarness({ v2CompactResult, config: { compactionModel: "google/gemini-2.5-flash" } });
+		const { signal } = new AbortController();
+		expect(await hooks.sessionBeforeCompact({ ...event, signal }, ctx)).toEqual({ nativeFailure });
+		expect(hooks.v2CompactCalls).toHaveLength(1);
+		expect(hooks.v2CompactCalls[0]).toMatchObject({ signal, maxRetries: 0 });
+		expect(hooks.fallbackCalls).toHaveLength(0);
+	}
+	const hooks = await loadHookHarness();
+	const controller = new AbortController();
+	const failure = { ...ctx, getSystemPrompt: () => { throw new Error("Owner failed"); } };
+	expect(await hooks.sessionBeforeCompact({ ...event, signal: controller.signal }, failure)).toEqual({ nativeFailure: "owner_failed" });
+	const stop = new AbortController();
+	const stopped = { ...ctx, getSystemPrompt: () => { stop.abort(); throw new Error("Stopped"); } };
+	expect(await hooks.sessionBeforeCompact({ ...event, signal: stop.signal }, stopped)).toEqual({ cancel: true });
+	expect(hooks.fallbackCalls).toHaveLength(0);
+	expect(aborts).toBe(0);
+});
+
+test("#25435: an unmanaged Responses provider keeps its ordinary fallback", async () => {
+	const hooks = await loadHookHarness({ v2CompactResult: { ok: false, reason: "non-2xx", status: 400 } });
+	const ctx = createContext({ model: { ...defaultModel, provider: "unmanaged" }, branchEntries: [createUserEntry("u", "Keep this instruction")] });
+	for (const reason of ["threshold", "manual"]) {
+		const event = { reason, signal: new AbortController().signal,
+			preparation: { firstKeptEntryId: "u", tokensBefore: 10, messagesToSummarize: [], turnPrefixMessages: [] } };
+		expect(await hooks.sessionBeforeCompact(event, ctx)).toBeUndefined();
+	}
+	expect(hooks.fallbackCalls).toHaveLength(2);
+	expect(hooks.v2CompactCalls).toHaveLength(2);
+});
+
 test("V2 compacts through the last user, then replays every sibling and its output once", async () => {
 	const { sessionBeforeCompact, beforeProviderRequest, v2CompactCalls } = await loadHookHarness({
 		config: { retainedMessageMaxItemTokens: 100 },
@@ -1594,10 +1638,53 @@ test("no per-model input limit leaves Pi in control of the output budget", async
 	expect(payload.max_output_tokens).toBe(16);
 });
 
+test.each([
+	["max_output_tokens", { max_output_tokens: 256 }, 256],
+	["max_tokens", { max_tokens: 256 }, undefined],
+	["max_completion_tokens", { max_completion_tokens: 256 }, undefined],
+	["no ceiling", {}, 1000],
+] as const)("separate input limit: measurement, inline and replay with %s", async (_, ceiling, expected) => {
+	const model = { ...defaultModel, contextWindow: 4000, maxTokens: 1000 };
+	const override = { inputLimit: 3000, reserveTokens: 1000 };
+	const settings = SettingsManager.inMemory({ compaction: { modelOverrides: { [`${model.provider}/${model.id}`]: override } } });
+	const create = spyOn(SettingsManager, "create").mockReturnValue(settings);
+	try {
+		const compactionItem = { type: "compaction", encrypted_content: "opaque" };
+		const { beforeProviderRequest, v2CompactCalls } = await loadHookHarness({ v2CompactResult: { ok: true, compactionItem } });
+		const user = createUserEntry("u", "x".repeat(11000)); // Estimates straddle the input limit.
+		const payload = { model: model.id, input: await serializeResponsesInput(model, [user.message!]), ...ceiling };
+		expect(await beforeProviderRequest({ payload }, createContext({ model, branchEntries: [user] }))).toBeUndefined();
+		expect(payload).toMatchObject(ceiling);
+
+		const reply = createAssistantEntry("a", [createTextBlock("OK")], model);
+		reply.message!.usage = { input: 2899, output: 100, totalTokens: 2999 };
+		const branch = [createUserEntry("seed", "seed"), reply, createUserEntry("next", "continue")];
+		const input = await serializeResponsesInput(model, branch.map(toReplayMessage));
+		const inline = await beforeProviderRequest(
+			{ payload: { model: model.id, input, ...ceiling } }, createContext({ model, branchEntries: branch }),
+		) as { input: unknown[]; max_output_tokens?: number };
+		expect(v2CompactCalls).toHaveLength(1);
+		expect(inline.input).toContainEqual(compactionItem);
+		expect(inline).toMatchObject(ceiling);
+		expect(inline.max_output_tokens).toBe(expected);
+
+		const entry = createCompactionEntry({ id: "cp", firstKeptEntryId: "seed", model, compactedWindow: inline.input });
+		const branchEntries = [...branch, entry];
+		const replay = await buildPiReplayPayload({
+			model, branchEntries, compactionEntry: entry, instructions: "", freshPreamble: "fresh",
+		});
+		const rewritten = await beforeProviderRequest({ payload: { ...replay, ...ceiling } }, createContext({ model, branchEntries }));
+		expect(rewritten).toMatchObject({ input: [replay.input[0], ...inline.input], ...ceiling });
+		expect((rewritten as { max_output_tokens?: number }).max_output_tokens).toBe(expected);
+	} finally {
+		create.mockRestore();
+	}
+});
+
 test("an interrupted call and its serializer stub stay together in a fitting prefix", async () => {
 	const hooks = await loadHookHarness({
 		config: { retainedMessageMaxItemTokens: 100 },
-		v2CompactResult: { ok: true, compactionItem: { type: "compaction", encrypted_content: "opaque" } },
+		v2CompactResult: { ok: true, compactionItem: { type: "compaction", id: "cmp_interrupted", encrypted_content: "opaque" } },
 	});
 	const model = { ...defaultModel, contextWindow: 3000, maxTokens: 1000 };
 	const branch = [
@@ -1618,13 +1705,15 @@ test("an interrupted call and its serializer stub stay together in a fitting pre
 	expect(sent).toHaveLength(4);
 });
 
-test("pre-admission projects only the checkpoint's spilled tool result, leaving the source intact", async () => {
+// Review of eac36828: a spilled grammar-tool output keeps its custom type and must
+// be restored at Pi's context admission exactly like a function output.
+test.each(["function_call_output", "custom_tool_call_output"])("pre-admission projects only the checkpoint's spilled tool result, leaving the source intact (%s)", async (outputType) => {
 	const { context } = await loadHookHarness();
 	const tool = createToolResultEntry("tool", "call_a|fc_a", "inspect", "original");
 	const output = "Full output saved to: result.jsonl";
 	const entry = createCompactionEntry({
 		id: "cp", firstKeptEntryId: "tool",
-		compactedWindow: [{ type: "function_call_output", call_id: "call_a", output }],
+		compactedWindow: [{ type: outputType, call_id: "call_a", output }],
 	});
 	entry.details!.strategy = NATIVE_COMPACTION_STRATEGY_V2;
 	entry.details!.spills = [{ toolCallId: "call_a|fc_a", timestamp: tool.message!.timestamp as number, index: 0 }];
@@ -1634,6 +1723,12 @@ test("pre-admission projects only the checkpoint's spilled tool result, leaving 
 	expect(result.messages[1]).toEqual({ ...tool.message, content: [{ type: "text", text: output }] });
 	expect(result.messages[2]).toEqual(other);
 	expect(tool.message!.content).toEqual([{ type: "text", text: "original" }]);
+	// Never-OK guard: a spill record pointing at any other item, or at another call, projects nothing.
+	for (const wrong of [{ type: "message", call_id: "call_a", output }, { type: outputType, call_id: "call_b", output }]) {
+		const stale = { ...entry, details: { ...entry.details!, compactedWindow: [wrong] } };
+		const kept = await context({ messages }, createContext({ branchEntries: [tool, stale] })) as { messages: unknown[] };
+		expect(kept.messages[1]).toEqual(tool.message);
+	}
 });
 
 test("V2 failure falls through to configured-model fallback", async () => {
@@ -1798,4 +1893,144 @@ test("Copilot persists resolved OAuth identity and replays compatible signed his
 	expect(JSON.stringify(nextRequest.input)).not.toContain("assistant-only-fact");
 	expect(nextRequest.input).toContainEqual({ type: "compaction", encrypted_content: "test-opaque-state" });
 	expect(JSON.stringify(nextRequest.input.at(-1))).toContain("Also retain this new tail");
+});
+
+// smarty-dev#25624: a Responses model with grammar tools (Pi's codemode) sends those calls as
+// custom_tool_call / custom_tool_call_output. A native checkpoint whose kept window holds such a
+// call must still replay; a mismatch aborts every later request of the session.
+// Pi 1.10 (the pinned 50c8fb1c) also replays every call with status "completed"; 0.87 omits it.
+test.each([false, true])("native replay keeps a kept grammar-tool call (custom_tool_call) and does not abort (replay status %p)", async (status) => {
+	const model = { ...defaultModel, compat: { supportsMidConvoSystemMessages: true } };
+	const window = [{ type: "compaction", encrypted_content: "current window" }];
+	const page = createUserEntry("page3", "PAGE 3 text. Reply PAGE 3 RECEIVED.");
+	const call = createAssistantEntry("call", [
+		{ type: "thinking", thinking: "", thinkingSignature: JSON.stringify(reasoning) },
+		createToolCallBlock("call_cm", "codemode", { code: "return paperclip.complete();" }, "ctc_cm"),
+	], model, "toolUse");
+	const result = createToolResultEntry("result", "call_cm|ctc_cm", "codemode", "Completion report accepted.");
+	const checkpoint = {
+		...createCompactionEntry({ id: "checkpoint", firstKeptEntryId: page.id, compactedWindow: window }),
+		systemMessage: { role: "system", content: "", sections: { skills: "<skills>original</skills>" }, timestamp: 1 },
+	};
+	checkpoint.details!.strategy = NATIVE_COMPACTION_STRATEGY_V2;
+	const branch = [
+		createUserEntry("page2", "PAGE 2 text."), createAssistantEntry("answer2", [createTextBlock("PAGE 2 RECEIVED", "final_answer")]),
+		page, call, result, checkpoint,
+	];
+	const codemode = { type: "custom", name: "codemode", description: "Run code", format: { type: "grammar", syntax: "lark", definition: "start: /.+/" } };
+	const request = () => {
+		const projection = buildSessionContext(
+			branch.map((entry, i) => ({ ...entry, parentId: branch[i - 1]?.id ?? null })) as never,
+		);
+		// Pi's own Responses serializer with codemode as a grammar tool, as on gpt-6-luna.
+		const input = convertResponsesMessages(model as never, { messages: convertToLlm(projection.messages) } as never,
+			new Set([model.provider]), { ...model.compat, grammarToolInputProperties: new Map([["codemode", "code"]]) } as never);
+		return { model: model.id, tools: [codemode],
+			input: status ? input.map((item: any) => item.type === "custom_tool_call" ? { ...item, status: "completed" } : item) : input };
+	};
+	const { beforeProviderRequest } = await loadHookHarness();
+	let aborted = false;
+	const ctx = { ...createContext({ model, branchEntries: branch }), abort: () => { aborted = true; } };
+	const payload = request();
+	expect(payload.input.map((item: any) => item.type)).toContain("custom_tool_call");
+	const wire = await beforeProviderRequest({ payload }, ctx) as any;
+	expect(aborted).toBe(false);
+	// The checkpoint covers the kept call; nothing of Pi's placeholder goes out.
+	expect(wire).toEqual({ ...payload, input: [payload.input[0], ...window] });
+	// The next turn on the same session replays too (the live case aborted every later request).
+	branch.push(createUserEntry("next", "Reply with exactly: FOLLOWUP OK"));
+	const next = request();
+	expect(await beforeProviderRequest({ payload: next }, ctx)).toEqual({ ...next, input: [next.input[0], ...window, ...next.input.slice(-1)] });
+	expect(aborted).toBe(false);
+});
+
+// smarty-dev#25624 review (Astra on 4d5ed46f): under input pressure the V2 inline preflight rebuilds
+// the live history for compaction. A live grammar-tool call must stay a custom call there too.
+test("input pressure: inline V2 compaction keeps a live grammar-tool call and does not abort", async () => {
+	const model = { ...defaultModel, contextWindow: 4000, maxTokens: 1000, compat: { supportsMidConvoSystemMessages: true } };
+	const override = { inputLimit: 3000, reserveTokens: 1000 };
+	const settings = SettingsManager.inMemory({ compaction: { modelOverrides: { [`${model.provider}/${model.id}`]: override } } });
+	const create = spyOn(SettingsManager, "create").mockReturnValue(settings);
+	try {
+		const compactionItem = { type: "compaction", encrypted_content: "opaque" };
+		const { beforeProviderRequest, v2CompactCalls } = await loadHookHarness({ v2CompactResult: { ok: true, compactionItem } });
+		const call = createAssistantEntry("call", [
+			createToolCallBlock("call_cm", "codemode", { code: "return paperclip.complete();" }, "ctc_cm"),
+		], model, "toolUse");
+		call.message!.usage = { input: 2899, output: 100, totalTokens: 2999 };
+		const branch = [
+			createUserEntry("seed", "seed"), call,
+			createToolResultEntry("result", "call_cm|ctc_cm", "codemode", "Completion report accepted. " + "x".repeat(2000)),
+		];
+		const codemode = { type: "custom", name: "codemode", description: "Run code", format: { type: "grammar", syntax: "lark", definition: "start: /.+/" } };
+		const input = convertResponsesMessages(model as never, { messages: convertToLlm(branch.map(toReplayMessage) as never) } as never,
+			new Set([model.provider]), { ...model.compat, grammarToolInputProperties: new Map([["codemode", "code"]]) } as never);
+		expect(input.map((item: any) => item.type)).toContain("custom_tool_call");
+		let aborted = false;
+		const ctx = { ...createContext({ model, branchEntries: branch }), abort: () => { aborted = true; } };
+		const inline = await beforeProviderRequest({ payload: { model: model.id, input, tools: [codemode] } }, ctx) as { input: unknown[] };
+		expect(aborted).toBe(false);
+		expect(v2CompactCalls).toHaveLength(1);
+		expect(inline.input).toContainEqual(compactionItem);
+	} finally {
+		create.mockRestore();
+	}
+});
+
+test("a compaction request rebuilt from the session writes the session's grammar-tool calls as Pi sends them", async () => {
+	const hooks = await loadHookHarness({
+		v2CompactResult: { ok: true, compactionItem: { type: "compaction", id: "cmp_custom", encrypted_content: "opaque" } },
+	});
+	const model = { ...defaultModel, contextWindow: 30000, maxTokens: 1000 };
+	const branch = [
+		createUserEntry("u", "Run the report."),
+		createAssistantEntry("a", [createToolCallBlock("cm", "codemode", { code: "return report();" }, "ctc_cm")], model, "toolUse"),
+		createToolResultEntry("r", "cm|ctc_cm", "codemode", "Report done."),
+	];
+	const codemode = { type: "custom", name: "codemode", description: "Run code", format: { type: "grammar", syntax: "lark", definition: "start: /.+/" } };
+	const ctx = createContext({ model, branchEntries: branch });
+	// A live request shows how Pi represents codemode in this session.
+	await hooks.beforeProviderRequest({ payload: { model: model.id, input: [], tools: [codemode] } }, ctx);
+	const event = { reason: "manual", signal: new AbortController().signal, preparation: {
+		firstKeptEntryId: "r", tokensBefore: 500, messagesToSummarize: [], turnPrefixMessages: [],
+	} };
+	expect(await hooks.sessionBeforeCompact(event, ctx)).toHaveProperty("compaction");
+	const sent = (hooks.v2CompactCalls[0]!.request as { input: unknown[] }).input;
+	expect(sent).toContainEqual({ type: "custom_tool_call", id: "ctc_cm", call_id: "cm", name: "codemode", input: "return report();" });
+	expect(sent).toContainEqual({ type: "custom_tool_call_output", call_id: "cm", output: "Report done." });
+	expect(JSON.stringify(sent)).not.toContain("function_call");
+});
+
+test("grammar-tool and namespaced calls serialize exactly as Pi's own Responses serializer", async () => {
+	const model = { ...defaultModel, compat: { supportsMidConvoSystemMessages: true } };
+	const call = createAssistantEntry("call", [
+		{ ...createToolCallBlock("cm", "codemode", { code: "return 1;", note: "extra" }, "ctc_cm"), namespace: "paperclip" },
+		{ ...createToolCallBlock("rd", "read", { path: "a.txt" }, "fc_rd"), namespace: "fs" },
+	], model, "toolUse");
+	const messages = [toReplayMessage(createUserEntry("u", "Go.")), toReplayMessage(call),
+		toReplayMessage(createToolResultEntry("r1", "cm|ctc_cm", "codemode", "1")),
+		toReplayMessage(createToolResultEntry("r2", "rd|fc_rd", "read", "text"))];
+	const pi = convertResponsesMessages(model as never, { messages: convertToLlm(messages as never) } as never,
+		new Set([model.provider]), { ...model.compat, grammarToolInputProperties: new Map([["codemode", "code"]]) } as never);
+	// The call's grammar property ("code") is not readable by an extension; Pi's replayed input identifies it.
+	const grammarTools = grammarToolsFromPayload({ input: pi });
+	const ours = serializeMessagesToResponsesInput(model as never, messages as never, { grammarTools });
+	const strip = (items: unknown[]) => items.map((item: any) => item.type?.endsWith("call") ? { ...item, status: undefined } : item);
+	expect(strip(ours)).toEqual(strip(pi));
+});
+
+// Review follow-up (on eac36828): with only a tool declaration (no replayed input to identify the grammar
+// property) a call with several properties stays a function call, and its result must be a function output too.
+test("a grammar-tool call that cannot be written as a custom call is never paired with a custom output", () => {
+	const model = { ...defaultModel };
+	const call = createAssistantEntry("call", [createToolCallBlock("cm", "codemode", { code: "return 1;", note: "x" }, "fc_cm")], model, "toolUse");
+	const messages = [toReplayMessage(call), toReplayMessage(createToolResultEntry("r", "cm|fc_cm", "codemode", "1"))];
+	const grammarTools = grammarToolsFromPayload({ tools: [{ type: "custom", name: "codemode" }] });
+	const ours = serializeMessagesToResponsesInput(model as never, messages as never, { grammarTools }) as Array<Record<string, unknown>>;
+	expect(ours.map((item) => item.type)).toEqual(["function_call", "function_call_output"]);
+	const single = serializeMessagesToResponsesInput(model as never, [
+		toReplayMessage(createAssistantEntry("c2", [createToolCallBlock("c2", "codemode", { code: "return 2;" }, "ctc_c2")], model, "toolUse")),
+		toReplayMessage(createToolResultEntry("r2", "c2|ctc_c2", "codemode", "2")),
+	] as never, { grammarTools }) as Array<Record<string, unknown>>;
+	expect(single.map((item) => item.type)).toEqual(["custom_tool_call", "custom_tool_call_output"]);
 });

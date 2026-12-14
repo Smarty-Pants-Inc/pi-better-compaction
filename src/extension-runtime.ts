@@ -5,6 +5,7 @@ import type {
 	ExtensionAPI,
 	ExtensionContext,
 	SessionBeforeCompactEvent,
+	SessionBeforeCompactResult,
 	SessionEntry,
 	TurnEndEvent,
 	TurnEndEventResult,
@@ -47,7 +48,7 @@ import {
 	rewriteResponsesPayloadWithNativeReplay,
 	serializeLiveTailToResponsesInput,
 } from "./payload-rewrite";
-import { getCompactionRequestExtras, rememberRequestContext } from "./request-context-cache";
+import { getCompactionRequestExtras, getGrammarTools, rememberRequestContext } from "./request-context-cache";
 import { compactFittingPrefix, estimateInput, InputBoundary, inputLimit, refusedBeforeOutput, sizeRequest } from "./fitting-prefix";
 import {
 	isResponsesCompatiblePayload,
@@ -269,7 +270,11 @@ async function runResponsesV1Compact(
 		requestSource = "latest-native-replay";
 		const input: ResponsesInputItem[] = [
 			...(cloneOpaqueWindow(latestNativeCompaction.entry.details.compactedWindow) as ResponsesInputItem[]),
-			...serializeLiveTailToResponsesInput({ model: runtime.currentModel, entries: liveTailEntries }),
+			...serializeLiveTailToResponsesInput({
+				model: runtime.currentModel,
+				entries: liveTailEntries,
+				grammarTools: getGrammarTools(runtime.model, getSessionId(ctx)),
+			}),
 		];
 		request = {
 			model: runtime.currentModel.id,
@@ -293,6 +298,7 @@ async function runResponsesV1Compact(
 					? buildAffinityRetiredSessionMessages(branchEntries, runtime.currentModel)
 					: buildSessionMessages(ctx),
 			instructions,
+			grammarTools: getGrammarTools(runtime.model, getSessionId(ctx)),
 		});
 	} else {
 		writeDebugArtifact(
@@ -415,6 +421,8 @@ async function runResponsesV2Compact(
 	inline?: { history: unknown[]; frame: number; limit: number },
 ): Promise<ResponsesCompactOutcome> {
 	let starts = new Map<number, Message>();
+	// Write grammar-tool calls as Pi sends them, so an inline history aligns and a split tail keeps their type.
+	const grammarTools = getGrammarTools(runtime.model, getSessionId(ctx));
 	const instructions = buildCompactionInstructions(ctx.getSystemPrompt(), event.customInstructions);
 	const latestNativeCompaction = resolveReplayableNativeCompaction(branchEntries, {
 		provider: runtime.provider,
@@ -436,7 +444,7 @@ async function runResponsesV2Compact(
 		const from = entry.details.keepResponse ? branchEntries.findIndex(item => item.id === entry.firstKeptEntryId) : index + 1;
 		if (from < 0) throw new InputBoundary();
 		const live = collectLiveTailMessages(branchEntries.slice(from).filter(item => item.id !== entry.id));
-		const tail = serializeMessagesToResponsesInput(runtime.currentModel, live, { messageStarts: starts });
+		const tail = serializeMessagesToResponsesInput(runtime.currentModel, live, { messageStarts: starts, grammarTools });
 		const previous = cloneOpaqueWindow(entry.details.compactedWindow) as ResponsesInputItem[];
 		starts = new Map([...starts].map(([i, message]) => [previous.length + i, message]));
 		request = { model: runtime.currentModel.id, input: [...previous, ...tail], instructions };
@@ -455,6 +463,7 @@ async function runResponsesV2Compact(
 				: buildSessionMessages(ctx),
 			instructions,
 			messageStarts: starts,
+			grammarTools,
 		});
 	} else {
 		writeDebugArtifact(
@@ -734,14 +743,63 @@ async function runAnthropicCompact(
 	};
 }
 
+type NativeFailure = "native_refused" | "owner_failed" | "invalid_native_result";
+
+// Own only the managed V2 Responses path. Decide synchronously, before auth or
+// provider work; no event-bus publisher or later handler identifies this attempt.
+function ownsNativeAttempt(event: SessionBeforeCompactEvent, ctx: ExtensionContext, config: ExtensionConfig): boolean {
+	const model = ctx.model;
+	return (event.reason === "manual" || event.reason === "threshold") &&
+		config.enabled && config.compactionVersion === "v2" && model?.provider === "openai" &&
+		model.api === "openai-responses" && config.responsesCompactApis.includes(model.api) &&
+		!!model.id?.trim() && !!normalizeBaseUrl(model.baseUrl);
+}
+
+async function runOwnedAttempt(
+	event: SessionBeforeCompactEvent,
+	ctx: ExtensionContext,
+	dependencies: ExtensionRuntimeDependencies,
+	state: RuntimeState,
+	config: ExtensionConfig,
+): Promise<SessionBeforeCompactResult & { nativeFailure?: NativeFailure }> {
+	let failure: NativeFailure = "owner_failed";
+	try {
+		// Preserve the provider outcome even if the fitting-prefix guard later
+		// rejects the window. Only an explicit input overflow can try a smaller cut.
+		const result = await handleSessionBeforeCompact(event, ctx, {
+			...dependencies,
+			async executeV2Compaction(options) {
+				const response = await dependencies.executeV2Compaction({ ...options, maxRetries: 0 });
+				if (response.ok) {
+					const item = response.compactionItem;
+					if (item?.type !== "compaction" || typeof item.id !== "string" || !item.id.trim() ||
+						typeof item.encrypted_content !== "string" || !item.encrypted_content.trim()) {
+						failure = "invalid_native_result";
+						return { ok: false, reason: "no-compaction-output" };
+					}
+				} else if (response.reason !== "context-too-large") {
+					failure = response.reason === "no-compaction-output" || response.reason === "multiple-compaction-outputs" ||
+						response.reason === "uncertain-output" ? "invalid_native_result" : "native_refused";
+				}
+				return response;
+			},
+		}, state, config, true);
+		if (event.signal.aborted) return { cancel: true };
+		if (result?.compaction) return result;
+	} catch {
+		// A claimed handler must not throw into Pi's ordinary extension fallback.
+	}
+	return event.signal.aborted ? { cancel: true } : { nativeFailure: failure };
+}
+
 async function handleSessionBeforeCompact(
 	event: SessionBeforeCompactEvent,
 	ctx: ExtensionContext,
 	dependencies: ExtensionRuntimeDependencies,
-	state: RuntimeState = {},
-	claimed?: ExtensionConfig,
+	state: RuntimeState,
+	config: ExtensionConfig,
+	claimed: boolean,
 ) {
-	const config = claimed ?? dependencies.loadExtensionConfig().config;
 	if (!config.enabled) return undefined;
 
 	writeDebugArtifact(
@@ -940,14 +998,15 @@ function routeInputLimit(ctx: ExtensionContext, runtime: NativeCompactionRuntime
 	}
 }
 
-// The Responses route enforces its input budget separately. Pi chose its
-// allowance before the rewrite, sometimes against a multi-megabyte result
-// now represented by a file reference. An accepted input leaves the full
-// model output reserve. Never adjust an ordinary usage-backed request.
+// Inline and replay replace the input, not the caller's output ceiling.
+// Pi exposes an explicit cap and its own clamp in the same field. Supply
+// the route reserve only when the rewritten request has no ceiling.
 function withOutputReserve(payload: ResponsesCompatibleRequestPayload, runtime: NativeCompactionRuntime, limit: number) {
 	const model = runtime.currentModel;
 	const reserve = Math.min(model.maxTokens, model.contextWindow - limit);
-	if (runtime.api !== "openai-responses" || !(reserve > 0) || payload.max_output_tokens === reserve) return payload;
+	if (runtime.api !== "openai-responses" || !(reserve > 0)) return payload;
+	if (payload.max_output_tokens !== undefined || payload.max_tokens !== undefined ||
+		payload.max_completion_tokens !== undefined) return payload;
 	if (model.compat && "supportsMaxOutputTokens" in model.compat && !model.compat.supportsMaxOutputTokens) return payload;
 	return { ...payload, max_output_tokens: reserve };
 }
@@ -979,7 +1038,7 @@ async function preflight(
 			event: "responses-input-budget", inputLimit: limit, model: runtime.model, action, tokensBefore,
 		}, config, ctx);
 		if (action === "send" || action === "measure") {
-			return state.pendingResponsesReplay || state.measuring ? withOutputReserve(payload, runtime, limit) : payload;
+			return state.pendingResponsesReplay ? withOutputReserve(payload, runtime, limit) : payload;
 		}
 		if (action === "block") throw new InputBoundary();
 		const preamble = extractFreshAuthoritativePreamble(payload);
@@ -1439,7 +1498,12 @@ export function registerExtensionRuntime(
 		const claimed = claims.get(event.signal);
 		claims.delete(event.signal);
 		try {
-			const result = await handleSessionBeforeCompact(event, ctx, dependencies, state, claimed);
+			const config = claimed ?? dependencies.loadExtensionConfig().config;
+			if (ownsNativeAttempt(event, ctx, config)) {
+				if (event.signal.aborted) return { cancel: true };
+				return runOwnedAttempt(event, ctx, dependencies, state, config);
+			}
+			const result = await handleSessionBeforeCompact(event, ctx, dependencies, state, config, !!claimed);
 			if (claimed && !result?.compaction && !event.signal.aborted) throw new InputBoundary();
 			return result;
 		} catch (error) {
@@ -1466,7 +1530,9 @@ export function registerExtensionRuntime(
 			const spill = spills.find(s => s.toolCallId === message.toolCallId && s.timestamp === message.timestamp);
 			if (!spill) return message;
 			const item = compactedWindow[spill.index] as Record<string, unknown> | undefined;
-			if (item?.type !== "function_call_output" || item.call_id !== message.toolCallId.split("|")[0] ||
+			// A grammar tool's spilled result keeps its custom output type.
+			if ((item?.type !== "function_call_output" && item?.type !== "custom_tool_call_output") ||
+				item.call_id !== message.toolCallId.split("|")[0] ||
 				typeof item.output !== "string") return message;
 			return { ...message, content: [{ type: "text" as const, text: item.output }] };
 		}) };
