@@ -1598,7 +1598,161 @@ test("recorded failure, live Claude run 2026-12-14 row 3: a refused Claude compa
 			status: 400, via: "current-model",
 		},
 	}]);
-	expect(warned).toContain("native compaction failed (Anthropic API error (400))");
+	expect(warned).toContain("native compaction refused (HTTP 400); used a local summary by cliproxyapi-anthropic/claude-sonnet-5-5");
+});
+
+/** Provider error text the warnings must never carry (a Responses error body can hold anything). */
+const PLANTED_PROVIDER_TEXT = "PLANTED-PROVIDER-TEXT-9c41";
+const copilotRoute: TestModel = { ...defaultModel, provider: "github-copilot", id: "gpt-6-astra", baseUrl: "https://api.individual.githubcopilot.com" };
+
+function refusedCompactEvent(user: TestSessionEntry) {
+	return {
+		type: "session_before_compact", reason: "threshold", willRetry: false, signal: new AbortController().signal, customInstructions: undefined,
+		preparation: { tokensBefore: 51754, firstKeptEntryId: user.id, previousSummary: undefined, messagesToSummarize: [toReplayMessage(user)], turnPrefixMessages: [] },
+	};
+}
+
+/** Runs a hook with stderr captured; returns its result and every warning line written there. */
+async function withStderr<T>(run: () => Promise<T>): Promise<{ result: T; stderr: string }> {
+	const spy = spyOn(process.stderr, "write").mockImplementation(() => true);
+	try {
+		const result = await run();
+		return { result, stderr: spy.mock.calls.map((call) => String(call[0])).join("") };
+	} finally {
+		spy.mockRestore();
+	}
+}
+
+test.each([
+	["Anthropic", claudeRoute, { anthropicCompactResult: { ok: false, reason: "request-failed", status: 400, errorMessage: `400 {"type":"error","error":{"message":"${PLANTED_PROVIDER_TEXT}"}}` } }],
+	["Responses", copilotRoute, { v2CompactResult: { ok: false, reason: "non-2xx", status: 400, errorMessage: `{"error":{"message":"${PLANTED_PROVIDER_TEXT}","param":"input"}}` } }],
+] as const)("a refused %s compaction warns with a fixed reason and status, never the provider's error text, in the UI and on stderr", async (_route, model, refusal) => {
+	const { runNativeFallbackCompaction } = await import("./native-fallback");
+	const user = createUserEntry("u_bounded", "Step D-R3load. Read the file.");
+	for (const fallbackFails of [false, true]) {
+		for (const withUI of [true, false]) {
+			const ui: string[] = [];
+			const { sessionBeforeCompact, appended } = await loadHookHarness({
+				...refusal,
+				nativeFallback: (args) => runNativeFallbackCompaction({
+					...(args as unknown as Parameters<typeof runNativeFallbackCompaction>[0]),
+					compactFn: (async (preparation: { firstKeptEntryId: string; tokensBefore: number }) => {
+						// The current model's own request can fail with provider text too.
+						if (fallbackFails) throw new Error(`400 ${PLANTED_PROVIDER_TEXT}`);
+						return { summary: "## Goal\nLocal summary.", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore, details: {} };
+					}) as never,
+				}),
+			});
+			const base = createContext({ branchEntries: [user], model });
+			const ctx = withUI ? { ...base, hasUI: true, ui: { notify: (text: string) => ui.push(text) } } : base;
+			const { result, stderr } = await withStderr(() => sessionBeforeCompact(refusedCompactEvent(user), ctx));
+			const warned = withUI ? ui.join("\n") : stderr;
+			const where = `${fallbackFails ? "failed" : "current-model"} fallback, ${withUI ? "UI" : "stderr"}`;
+
+			expect({ where, leaked: `${ui.join("\n")}\n${stderr}\n${JSON.stringify(appended)}`.includes(PLANTED_PROVIDER_TEXT) })
+				.toEqual({ where, leaked: false });
+			expect(warned).toContain("native compaction refused (HTTP 400); used a local summary by ");
+			if (fallbackFails) {
+				// The secondary warning names only the reason code; Pi's own compaction follows.
+				if (withUI) expect(warned).toContain(`compaction model "${model.provider}/${model.id}" unusable (compact-failed)`);
+				expect(result).toBeUndefined();
+				expect(appended.map((entry) => (entry.data as { via?: string }).via)).toEqual(["pi-default"]);
+			} else {
+				expect((result as { compaction?: { details?: unknown } }).compaction?.details).toMatchObject({ fallback: true });
+			}
+		}
+	}
+});
+
+test.each(["refuses", "throws"] as const)("a Responses route whose credential lookup %s is a failed native compaction: the fallback is marked, recorded and warned", async (mode) => {
+	const { runNativeFallbackCompaction } = await import("./native-fallback");
+	const fallbackModel = { provider: "openai", id: "gpt-5-mini-fallback", api: "openai-responses", baseUrl: "https://api.openai.com/v1" };
+	const user = createUserEntry("u_auth", "Summarize the work so far.");
+	const run = async (model: TestModel) => {
+		const summarizedWith: unknown[] = [];
+		const harness = await loadHookHarness({
+			config: { compactionModel: `${fallbackModel.provider}/${fallbackModel.id}` },
+			nativeFallback: (args) => runNativeFallbackCompaction({
+				...(args as unknown as Parameters<typeof runNativeFallbackCompaction>[0]),
+				compactFn: (async (preparation: { firstKeptEntryId: string; tokensBefore: number }, used: unknown) => {
+					summarizedWith.push(used);
+					return { summary: "## Goal\nConfigured-model summary.", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore, details: {} };
+				}) as never,
+			}),
+		});
+		const base = createContext({ branchEntries: [user], model, registryModels: [fallbackModel] });
+		const ctx = {
+			...base,
+			modelRegistry: {
+				...base.modelRegistry,
+				// The session model's credential is unusable (an expired OAuth token); the configured model's is fine.
+				getApiKeyAndHeaders: async (target: { provider: string }) => {
+					if (target.provider !== model.provider) return { ok: true, apiKey: "sk-fallback" };
+					if (mode === "throws") throw new Error(`token refresh failed: ${PLANTED_PROVIDER_TEXT}`);
+					return { ok: false, error: `token refresh failed: ${PLANTED_PROVIDER_TEXT}` };
+				},
+			},
+		};
+		const { result, stderr } = await withStderr(() => harness.sessionBeforeCompact(refusedCompactEvent(user), ctx));
+		return { result: result as { compaction?: { details?: Record<string, unknown> } } | undefined, stderr, appended: harness.appended, summarizedWith, v2: harness.v2CompactCalls };
+	};
+
+	const failed = await run(copilotRoute);
+	expect(failed.v2).toHaveLength(0);
+	expect(failed.summarizedWith).toEqual([fallbackModel]);
+	expect(failed.result?.compaction?.details).toMatchObject({ fallback: true, fallbackReason: "auth-failed" });
+	expect(failed.appended).toEqual([{
+		customType: "pi-better-compaction.compaction-fallback",
+		data: { v: 1, reason: "auth-failed", provider: copilotRoute.provider, api: copilotRoute.api, model: copilotRoute.id, status: null, via: "configured-model" },
+	}]);
+	expect(failed.stderr).toContain("native compaction could not authenticate; used a local summary by openai/gpt-5-mini-fallback");
+	expect(failed.stderr).not.toContain(PLANTED_PROVIDER_TEXT);
+
+	// An API without native compaction is an intentional skip, not a failure: nothing is recorded or marked.
+	const skipped = await run({ ...copilotRoute, api: "openai-completions" });
+	expect(skipped.result?.compaction?.details).not.toHaveProperty("fallback");
+	expect(skipped.appended).toEqual([]);
+	expect(skipped.stderr).toBe("");
+});
+
+test.each(["current model", "configured model"] as const)("after a refused Copilot compaction, the %s fallback summarizes at the endpoint the credential resolves to", async (writer) => {
+	const { runNativeFallbackCompaction } = await import("./native-fallback");
+	const authBaseUrl = "https://api.enterprise.githubcopilot.com";
+	const configured = { ...copilotRoute, id: "gpt-6-mini" };
+	const user = createUserEntry("u_endpoint", "Record the code from the assistant.");
+	const calls: Array<{ baseUrl?: string; id?: string; apiKey?: string; headers?: unknown }> = [];
+	const { sessionBeforeCompact, v2CompactCalls, appended } = await loadHookHarness({
+		v2CompactResult: { ok: false, reason: "non-2xx", status: 400 },
+		config: writer === "configured model" ? { compactionModel: `${configured.provider}/${configured.id}` } : {},
+		nativeFallback: (args) => runNativeFallbackCompaction({
+			...(args as unknown as Parameters<typeof runNativeFallbackCompaction>[0]),
+			compactFn: (async (preparation: { firstKeptEntryId: string; tokensBefore: number }, used: { baseUrl?: string; id?: string }, apiKey?: string, headers?: unknown) => {
+				calls.push({ baseUrl: used.baseUrl, id: used.id, apiKey, headers });
+				return { summary: "## Goal\nLocal summary.", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore, details: {} };
+			}) as never,
+		}),
+	});
+	const base = createContext({ branchEntries: [user], model: copilotRoute, registryModels: [configured] });
+	const ctx = {
+		...base,
+		modelRegistry: {
+			...base.modelRegistry,
+			// The Individual model's OAuth credential resolves to the Enterprise deployment.
+			getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "copilot-token", headers: { "Copilot-Integration-Id": "vscode-chat", "x-drop": null }, baseUrl: authBaseUrl }),
+		},
+	};
+	const { result } = await withStderr(() => sessionBeforeCompact(refusedCompactEvent(user), ctx));
+
+	// The native attempt and its fallback go to the same deployment.
+	expect((v2CompactCalls[0].runtime as { responsesUrl: string }).responsesUrl).toBe(`${authBaseUrl}/responses`);
+	expect(calls).toEqual([{
+		baseUrl: authBaseUrl,
+		id: writer === "configured model" ? configured.id : copilotRoute.id,
+		apiKey: "copilot-token",
+		headers: { "Copilot-Integration-Id": "vscode-chat" },
+	}]);
+	expect((result as { compaction?: { details?: unknown } }).compaction?.details).toMatchObject({ fallback: true, fallbackReason: "non-2xx" });
+	expect(appended.map((entry) => (entry.data as { via?: string }).via)).toEqual([writer === "configured model" ? "configured-model" : "current-model"]);
 });
 
 test("responses compact stores the extracted assistant summary text as the entry summary", async () => {

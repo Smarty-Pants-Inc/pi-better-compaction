@@ -5,6 +5,7 @@ import {
 	type SessionBeforeCompactEvent,
 } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import { normalizeBaseUrl } from "./runtime";
 import type { ExtensionConfig } from "./types";
 
 export type ParsedModelSpec = {
@@ -42,7 +43,7 @@ export type NativeFallbackResult =
 export type NativeCompactFn = typeof compact;
 
 type ResolvedAuth =
-	| { ok: true; apiKey?: string; headers?: Record<string, string | null>; env?: Record<string, string> }
+	| { ok: true; apiKey?: string; headers?: Record<string, string | null>; baseUrl?: string; env?: Record<string, string> }
 	| { ok: false; error: string };
 
 /** Strip null-valued entries so downstream consumers receive a clean Record<string, string>. */
@@ -142,6 +143,10 @@ export async function runNativeFallbackCompaction(args: {
 	if (!auth.ok) {
 		return { ok: false, reason: "auth-failed", modelSpec, errorMessage: auth.error };
 	}
+	// The credential can route the model to another deployment (Copilot Individual vs
+	// Enterprise). Summarize at the resolved endpoint, as the native path does.
+	const authBaseUrl = normalizeBaseUrl(auth.baseUrl);
+	if (authBaseUrl) model = { ...model, baseUrl: authBaseUrl };
 
 	try {
 		const result = await compactFn(

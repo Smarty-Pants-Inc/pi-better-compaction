@@ -17,6 +17,8 @@ type NativeCompactionFailureReason =
 	| "unsupported-api"
 	| "missing-base-url"
 	| "missing-api-key"
+	/** The auth lookup for an eligible route refused or threw: a failed native attempt, not a skip. */
+	| "auth-failed"
 	| "unsupported-payload"
 	| "payload-model-mismatch";
 
@@ -130,7 +132,7 @@ export function buildCompactPath(api: ResponsesCompactApi): string {
 async function resolveRequestAuth(
 	ctx: ExtensionContext,
 	model: RuntimeModel,
-): Promise<{ apiKey?: string; headers?: Record<string, string | null>; baseUrl?: string }> {
+): Promise<{ ok: true; apiKey?: string; headers?: Record<string, string | null>; baseUrl?: string } | { ok: false }> {
 	const modelRegistry = ctx.modelRegistry as {
 		getApiKeyAndHeaders?: (currentModel: RuntimeModel) => Promise<
 			| { ok: true; apiKey?: string; headers?: Record<string, string | null>; baseUrl?: string }
@@ -139,11 +141,15 @@ async function resolveRequestAuth(
 	};
 
 	if (typeof modelRegistry.getApiKeyAndHeaders !== "function") {
-		return {};
+		return { ok: true };
 	}
 
-	const auth = await modelRegistry.getApiKeyAndHeaders(model);
-	return auth.ok ? { apiKey: auth.apiKey, headers: auth.headers, baseUrl: auth.baseUrl } : {};
+	try {
+		const auth = await modelRegistry.getApiKeyAndHeaders(model);
+		return auth.ok ? { ok: true, apiKey: auth.apiKey, headers: auth.headers, baseUrl: auth.baseUrl } : { ok: false };
+	} catch {
+		return { ok: false };
+	}
 }
 
 export function isSupportedApi(api: string): api is ResponsesCompactApi {
@@ -241,7 +247,11 @@ export async function resolveNativeCompactionEnvironment(
 		requestPayload = payload;
 	}
 
-	const { apiKey, headers, baseUrl: authBaseUrl } = await resolveRequestAuth(ctx, currentModel);
+	const auth = await resolveRequestAuth(ctx, currentModel);
+	if (!auth.ok) {
+		return { ok: false, reason: "auth-failed", ...descriptor };
+	}
+	const { apiKey, headers, baseUrl: authBaseUrl } = auth;
 	// OAuth can route a configured Individual model to an Enterprise endpoint.
 	// Use the same resolved endpoint for transport AND persisted replay identity.
 	const baseUrl = normalizeBaseUrl(authBaseUrl) ?? descriptor.baseUrl;

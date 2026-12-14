@@ -102,12 +102,13 @@ type ResponsesCompactOutcome =
 	/** `failure` is set when a native compaction was attempted (or due) and did not succeed. */
 	| { outcome: "failed"; failure?: NativeCompactionFailure };
 
-/** Why a native compaction attempt failed, for the fallback record. Content-free. */
+/**
+ * Why a native compaction attempt failed, for the fallback record and warning.
+ * Content-free: provider error text never goes here (it stays in debug artifacts).
+ */
 type NativeCompactionFailure = {
 	reason: string;
 	status?: number;
-	/** Shown in the warning only, never recorded: it can hold provider text. */
-	detail?: string;
 };
 
 /** Custom session entry recording that a compaction fell back after a failed native attempt. Content-free. */
@@ -445,7 +446,7 @@ async function runResponsesV1Compact(
 			config,
 			ctx,
 		);
-		return compactResult.reason === "aborted" ? { outcome: "aborted" } : { outcome: "failed", failure: { reason: compactResult.reason, status: compactResult.status, detail: compactResult.errorMessage } };
+		return compactResult.reason === "aborted" ? { outcome: "aborted" } : { outcome: "failed", failure: { reason: compactResult.reason, status: compactResult.status } };
 	}
 
 	let details: NativeCompactionDetails;
@@ -679,7 +680,7 @@ async function runResponsesV2Compact(
 			config,
 			ctx,
 		);
-		return v2Result.reason === "aborted" ? { outcome: "aborted" } : { outcome: "failed", failure: { reason: v2Result.reason, status: v2Result.status, detail: v2Result.errorMessage } };
+		return v2Result.reason === "aborted" ? { outcome: "aborted" } : { outcome: "failed", failure: { reason: v2Result.reason, status: v2Result.status } };
 	}
 
 	const { result: v2Result, window: compactedWindow } = fitted;
@@ -1060,7 +1061,7 @@ async function runAnthropicCompact(
 		// The fallback reports this failure loudly, in every mode (handleSessionBeforeCompact).
 		return result.reason === "aborted"
 			? { outcome: "aborted" }
-			: { outcome: "failed", failure: { reason: result.reason, status: result.status, detail: result.errorMessage } };
+			: { outcome: "failed", failure: { reason: result.reason, status: result.status } };
 	}
 
 	// Validate the provider id as received: a padded id never becomes valid by trimming.
@@ -1070,7 +1071,7 @@ async function runAnthropicCompact(
 		: undefined;
 	if (route.binding && !messageId) {
 		writeDebugArtifact("compaction-event", { event: "session_before_compact.anthropic-invalid-message-id", ...identity }, config, ctx);
-		return { outcome: "failed", failure: { reason: "invalid-message-id", detail: "Anthropic server compaction returned no valid message id" } };
+		return { outcome: "failed", failure: { reason: "invalid-message-id" } };
 	}
 	// The block belongs to the model the request was serialized for, which may not be the live model.
 	const made = { ...identity, model: result.model };
@@ -1233,6 +1234,9 @@ async function handleSessionBeforeCompact(
 		nativeFailure ??= responsesOutcome.failure;
 		// failed: fall through to the configured-model fallback below.
 	} else {
+		// An eligible route whose credential lookup failed is a failed native
+		// attempt; an unsupported API (or a disabled one) is an intentional skip.
+		if (resolution.reason === "auth-failed") nativeFailure ??= { reason: "auth-failed" };
 		writeDebugArtifact(
 			"compaction-event",
 			{
@@ -1310,9 +1314,10 @@ async function handleSessionBeforeCompact(
 
 	// Intentional pi-default paths: no configured model, or it matches the current one.
 	if (fallback.reason !== "no-model-configured" && fallback.reason !== "same-as-current-model") {
+		// The reason code only: errorMessage can carry provider text (debug artifact above).
 		notifyWarning(
 			ctx,
-			`compaction model "${fallback.modelSpec ?? ctx.model?.id}" unusable (${fallback.reason}${fallback.errorMessage ? `: ${fallback.errorMessage}` : ""}); using pi's default compaction`,
+			`compaction model "${fallback.modelSpec ?? ctx.model?.id}" unusable (${fallback.reason}); using pi's default compaction`,
 		);
 	}
 	if (nativeFailure) {
@@ -1347,8 +1352,31 @@ function reportCompactionFallback(
 	try {
 		state.record?.(COMPACTION_FALLBACK_ENTRY, record);
 	} catch { /* A journal write failure must not stop the compaction. */ }
-	const cause = failure.detail?.trim() || `${failure.reason}${record.status === null ? "" : ` ${record.status}`}`;
-	notifyLoud(ctx, `native compaction failed (${cause}); this compaction is a local summary by ${writer}, not a native checkpoint`);
+	notifyLoud(ctx, `${describeNativeFailure(failure.reason, record.status)}; used a local summary by ${writer}, not a native checkpoint`);
+}
+
+/** Fixed descriptions of native failure reasons. Never provider text. */
+const NATIVE_FAILURE_DESCRIPTIONS: Readonly<Record<string, string>> = {
+	"request-failed": "native compaction request failed",
+	"non-2xx": "native compaction request failed",
+	"retries-exhausted": "native compaction request failed after retries",
+	"network-error": "native compaction could not reach the provider",
+	"auth-failed": "native compaction could not authenticate",
+	"context-too-large": "native compaction input was too large",
+	"tools-unavailable": "native compaction skipped: no current tool declarations",
+	"tools-undeclared": "native compaction skipped: tool declarations do not cover this history",
+	...Object.fromEntries([
+		"invalid-response", "invalid-message-id", "empty-body", "invalid-json", "malformed-response", "empty-output",
+		"no-compaction-output", "multiple-compaction-outputs", "uncertain-output", "stream-parse-error",
+	].map((reason) => [reason, "native compaction returned an unusable result"])),
+};
+
+function describeNativeFailure(reason: string, status: number | null): string {
+	const code = status !== null && Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined;
+	const refused = reason === "request-failed" || reason === "non-2xx" || reason === "retries-exhausted";
+	if (refused && code !== undefined) return `native compaction refused (HTTP ${code})`;
+	const text = Object.hasOwn(NATIVE_FAILURE_DESCRIPTIONS, reason) ? NATIVE_FAILURE_DESCRIPTIONS[reason] : "native compaction failed";
+	return code === undefined ? text : `${text} (HTTP ${code})`;
 }
 
 /** The fallback's own details, marked so a reader can tell it from a native checkpoint. */
