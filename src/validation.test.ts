@@ -3,10 +3,11 @@ import type { ThinkingContent } from "@earendil-works/pi-ai";
 import { convertResponsesMessages } from "@earendil-works/pi-ai/api/openai-responses-shared";
 import { buildSessionContext, convertToLlm, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { createCheckpointSummaryGenerator, type GenerateCheckpointSummary } from "./checkpoint-summary";
-import { registerExtensionRuntime } from "./extension-runtime";
+import { describeUnreadableCheckpoint, registerExtensionRuntime } from "./extension-runtime";
 import { maskingEmit } from "../test/credential-guard-events";
 import { inputLimit, refusedBeforeOutput } from "./fitting-prefix";
 import { clearRequestContextCache } from "./request-context-cache";
+import { PI_COMPACTION_SUMMARY_PREFIX } from "./retained-messages";
 import {
 	createResponsesInputParitySignature,
 	grammarToolsFromPayload,
@@ -1583,7 +1584,7 @@ type FakeRequest = { kind: "compaction" | "summary"; model: string; input: unkno
  * any other request is Pi's summary request, answered with `summary(input)`. Every request is recorded.
  */
 async function withFakeResponsesServer<T>(
-	options: { refuseCompaction?: boolean; summary?: (input: unknown[]) => string },
+	options: { refuseCompaction?: boolean; summary?: (input: unknown[]) => string; failSummary?: () => boolean },
 	run: (server: { baseUrl: string; requests: FakeRequest[] }) => Promise<T>,
 ): Promise<T> {
 	const requests: FakeRequest[] = [];
@@ -1608,6 +1609,11 @@ async function withFakeResponsesServer<T>(
 				]);
 			}
 			requests.push({ kind: "summary", model, input });
+			if (options.failSummary?.()) {
+				return new Response(JSON.stringify({ error: { message: "summary refused", type: "invalid_request_error" } }), {
+					status: 400, headers: { "content-type": "application/json" },
+				});
+			}
 			const text = options.summary?.(input) ??
 				`## Decisions\n${JSON.stringify(input).includes(DECISION_REGISTER) ? DECISION_REGISTER : "none"}`;
 			const item = { type: "message", id: "msg_sum", role: "assistant", status: "completed", content: [{ type: "output_text", text, annotations: [] }] };
@@ -1835,7 +1841,8 @@ test("a text summary never costs the protected newest user message: it is declin
 			...thresholdEvent(next, "a_more"),
 			preparation: { ...thresholdEvent(next, "a_more").preparation, previousSummary: NATIVE_COMPACTION_FALLBACK_SUMMARY, messagesToSummarize: [] },
 		}, createContext({ branchEntries: next, model: luna })) as CompactionOutput;
-		expect(requests.map((request) => request.kind)).toEqual(["compaction", "summary"]);
+		// The native-only checkpoint's range is summarized again from the branch, then what follows its kept boundary.
+		expect(requests.map((request) => request.kind)).toEqual(["compaction", "summary", "summary"]);
 		expect(requests[0]!.input).toContainEqual(newestItem);
 		expect(again.compaction.details).toMatchObject({ textSummary: false, textSummaryReason: "over-budget" });
 		expect(again.compaction.details.compactedWindow).toContainEqual(newestItem);
@@ -1952,6 +1959,181 @@ test("a later native compaction updates the previous text summary and does not k
 	expect(window).toEqual([newSummary, u1Item, u2Item, item]);
 	expect(result.compaction.details).toMatchObject({ textSummary: true, textSummaryIndex: 0 });
 	expect(result.compaction.summary).toBe("NEW SUMMARY R1-001=5 R1-002=6");
+});
+
+// Success, then a failed summary, then success: the decisions recorded before the first cut are only in the first
+// checkpoint's text summary, which the native-only second checkpoint carried as a retained message.
+const DECISIONS = ["DECISION-ALPHA", "DECISION-BRAVO", "DECISION-CHARLIE"];
+const echoDecisions = (input: unknown[]) => {
+	const text = JSON.stringify(input);
+	return `## Decisions\n${DECISIONS.filter((decision) => text.includes(decision)).join("\n") || "none"}`;
+};
+
+async function successFailureSuccess(options: { breakCoverage?: boolean } = {}) {
+	let failSummary = false;
+	return withFakeResponsesServer({ summary: echoDecisions, failSummary: () => failSummary }, async ({ baseUrl, requests }) => {
+		const luna = fakeServerModel(baseUrl);
+		const { sessionBeforeCompact, beforeProviderRequest } = await productionSummaryHarness({ mask: maskSecret });
+		const ctx = (branch: TestSessionEntry[]) => createContext({ branchEntries: branch, model: luna });
+		const settings = { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 };
+		const fileOps = () => ({ read: new Set(), written: new Set(), edited: new Set() });
+		const commit = (id: string, result: CompactionOutput) => ({ type: "compaction", id, timestamp: nextTimestamp(), ...result.compaction }) as never as TestSessionEntry;
+		// Pi's own preparation: the previous entry's summary, and what lies between its kept boundary and the cut.
+		const prepare = (branch: TestSessionEntry[], previous: TestSessionEntry | undefined, firstKeptEntryId: string) => {
+			const from = previous ? branch.findIndex((entry) => entry.id === previous.firstKeptEntryId) : 0;
+			const to = branch.findIndex((entry) => entry.id === firstKeptEntryId);
+			return {
+				type: "session_before_compact", reason: "threshold", willRetry: false, signal: new AbortController().signal,
+				preparation: {
+					firstKeptEntryId, tokensBefore: 120_000, previousSummary: previous?.summary,
+					messagesToSummarize: branch.slice(from, to).filter((entry) => entry.type === "message").map(toReplayMessage),
+					turnPrefixMessages: [], isSplitTurn: false, fileOps: fileOps(), settings,
+				},
+			};
+		};
+
+		// Each decision is followed by two ~25,000-token fillers, so the retained-message budget never reaches it.
+		const filler = (id: string) => [
+			createUserEntry(id, `TEST filler ${id}\n` + `filler row ${id}; `.repeat(6_000)),
+			createAssistantEntry(`${id}_ack`, [createTextBlock(`${id} OK`, "final_answer")], luna),
+		];
+		const decision = (id: string, text: string) => [
+			createUserEntry(id, text), createAssistantEntry(`${id}_ack`, [createTextBlock("Recorded", "final_answer")], luna),
+		];
+
+		// A: the decision is recorded before the first cut; the summary carries it.
+		const branch: TestSessionEntry[] = [...decision("d1", `Record ${DECISIONS[0]} for later.`), ...filler("f1"), ...filler("g1")];
+		const a = await sessionBeforeCompact(prepare(branch, undefined, "g1"), ctx(branch)) as CompactionOutput;
+		expect(a.compaction.details).toMatchObject({ textSummary: true, textSummaryIndex: 0 });
+		const cpA = commit("cp_a", a);
+		branch.push(cpA, ...decision("d2", `Record ${DECISIONS[1]} too. TOKEN=sk-proj-SECRETVALUE`), ...filler("f2"), ...filler("g2"));
+
+		// B: the summary fails. The checkpoint is native-only and still carries A's summary, at a recorded position.
+		failSummary = true;
+		const b = await sessionBeforeCompact(prepare(branch, cpA, "g2"), ctx(branch)) as CompactionOutput;
+		failSummary = false;
+		expect(b.compaction.summary).toBe(NATIVE_COMPACTION_FALLBACK_SUMMARY);
+		const cpB = commit("cp_b", b);
+		// The range B covered starts at A's kept boundary; without it the range cannot be read back.
+		if (options.breakCoverage) cpA.firstKeptEntryId = "pruned";
+		branch.push(cpB, ...decision("d3", `Record ${DECISIONS[2]} as well.`), ...filler("f3"), ...filler("g3"),
+			createUserEntry("u_new", "Newest instruction: list every decision."),
+			createAssistantEntry("u_new_ack", [createTextBlock("Working", "final_answer")], luna));
+
+		// C: the summary succeeds again.
+		requests.length = 0;
+		const c = await sessionBeforeCompact(prepare(branch, cpB, "u_new"), ctx(branch)) as CompactionOutput;
+		const cpC = commit("cp_c", c);
+		const next = [...branch, cpC, createUserEntry("recall", "Which decisions were recorded?")];
+		const payload = await buildPiReplayPayload({ model: luna, instructions: "instructions", freshPreamble: "fresh", branchEntries: next, compactionEntry: cpC });
+		const sent = (await beforeProviderRequest({ payload }, ctx(next)) as { input: unknown[] }).input;
+		return { b, c, sent, requests, luna };
+	});
+}
+
+test("success, failure, success: the next summary updates the last readable one over the range only the opaque item covered, and the model sees every decision", async () => {
+	const { b, c, sent, requests } = await successFailureSuccess();
+	// Before: the new summary saw neither A's summary nor B's range ({ALPHA: false, BRAVO: false}).
+	const visible = JSON.stringify(sent);
+	expect(Object.fromEntries(DECISIONS.map((decision) => [decision, visible.includes(decision)])))
+		.toEqual(Object.fromEntries(DECISIONS.map((decision) => [decision, true])));
+	// B, native-only, carried A's summary at a recorded position; that position, not its text, identified it.
+	expect(b.compaction.details).toMatchObject({ textSummary: false, textSummaryIndex: 0 });
+	expect(JSON.stringify(b.compaction.details.compactedWindow[0])).toContain(DECISIONS[0]);
+	expect(c.compaction.summary).toBe(`## Decisions\n${DECISIONS.join("\n")}`);
+	expect(c.compaction.details).toMatchObject({ textSummary: true, textSummaryIndex: 0 });
+	// One summary in the model-visible window, the new one, first after the preamble; A's is not repeated.
+	const frames = sent.filter((item) => JSON.stringify(item).includes(SUMMARY_FRAME));
+	expect(frames).toHaveLength(1);
+	expect(sent[1]).toEqual(frames[0]);
+	// Two summary updates: B's range onto A's summary, then everything since B's kept boundary.
+	const summaries = requests.filter((request) => request.kind === "summary");
+	expect(summaries).toHaveLength(2);
+	expect(JSON.stringify(summaries[0]!.input)).toContain(DECISIONS[0]);
+	expect(JSON.stringify(summaries[0]!.input)).toContain(DECISIONS[1]);
+	expect(JSON.stringify(summaries[0]!.input)).not.toContain(DECISIONS[2]);
+	expect(JSON.stringify(summaries[1]!.input)).toContain(DECISIONS[2]);
+	// The rebuilt range was read from masked clones of the branch, never the original.
+	expect(JSON.stringify(summaries[0]!.input)).toContain("TOKEN=sk-proj-MASKED");
+	expect(JSON.stringify(requests)).not.toContain("SECRETVALUE");
+});
+
+test("success, failure, success without established coverage: no summary replaces the earlier one, which stays in the window, and the native-only safeguards stay", async () => {
+	const { c, sent, requests, luna } = await successFailureSuccess({ breakCoverage: true });
+	expect(requests.filter((request) => request.kind === "summary")).toHaveLength(0);
+	expect(c.compaction.summary).toBe(NATIVE_COMPACTION_FALLBACK_SUMMARY);
+	expect(c.compaction.details).toMatchObject({ textSummary: false, textSummaryReason: "coverage-unknown" });
+	// A's summary is kept as a retained message, at its recorded position.
+	const window = c.compaction.details.compactedWindow;
+	const at = c.compaction.details.textSummaryIndex as number;
+	expect(JSON.stringify(window[at])).toContain(DECISIONS[0]);
+	expect(JSON.stringify(sent)).toContain(DECISIONS[0]);
+	// Another model is still warned that it cannot read the checkpoint.
+	const entry = { type: "compaction", id: "cp_c", timestamp: nextTimestamp(), ...c.compaction };
+	expect(describeUnreadableCheckpoint([entry] as never, { provider: "other", api: "openai-responses", id: "other-model" })).toBeDefined();
+	void luna;
+});
+
+test("a pasted Pi summary frame is the person's message: it stays the newest user message and is kept beside the summary", async () => {
+	await withFakeResponsesServer({}, async ({ baseUrl }) => {
+		const luna = fakeServerModel(baseUrl);
+		const { sessionBeforeCompact } = await productionSummaryHarness();
+		const pasted = `${PI_COMPACTION_SUMMARY_PREFIX}an old summary I copied</summary>\n\nNow do PASTED-TASK-7.`;
+		const branch = [
+			createUserEntry("u_old", "Older instruction"),
+			createAssistantEntry("a_old", [createTextBlock("Done", "final_answer")], luna),
+			createUserEntry("u_pasted", pasted),
+			createAssistantEntry("a_pasted", [createTextBlock("Working", "final_answer")], luna),
+		];
+		const [pastedItem] = await serializeResponsesInput(luna, [toReplayMessage(branch[2]!)]);
+		const result = await sessionBeforeCompact(thresholdEvent(branch, "u_pasted"), createContext({ branchEntries: branch, model: luna })) as CompactionOutput;
+		const window = result.compaction.details.compactedWindow;
+		expect(result.compaction.details).toMatchObject({ textSummary: true, textSummaryIndex: 0 });
+		// Before: the pasted message was dropped and "Older instruction" was the newest one replayed.
+		expect(window).toContainEqual(pastedItem);
+		const users = window.filter((item) => (item as { role?: string }).role === "user");
+		expect(users.at(-1)).toEqual(pastedItem);
+	});
+});
+
+test("a mixed-media newest instruction is cut to the room its images leave, or the compaction is refused before anything is sent", async () => {
+	const image = (n: number) => ({ type: "image", data: Buffer.alloc(2_200, n).toString("base64"), mimeType: "image/png" });
+	const mixed = (id: string, images: number) => ({
+		type: "message", id, timestamp: nextTimestamp(),
+		message: { role: "user", content: [{ type: "text", text: "MIXED-START " + "t".repeat(165_000) + " MIXED-END" }, ...Array.from({ length: images }, (_, n) => image(n))], timestamp: Date.now() },
+	}) as TestSessionEntry;
+	await withFakeResponsesServer({}, async ({ baseUrl, requests }) => {
+		const model = { ...fakeServerModel(baseUrl), input: ["text", "image"] };
+		const { sessionBeforeCompact } = await productionSummaryHarness();
+		const run = async (images: number) => {
+			const branch = [
+				createUserEntry("u_old", "Older instruction"),
+				createAssistantEntry("a_old", [createTextBlock("Done", "final_answer")], model),
+				mixed("u_mixed", images),
+				createAssistantEntry("a_mixed", [createTextBlock("Working", "final_answer")], model),
+			];
+			requests.length = 0;
+			return await sessionBeforeCompact(thresholdEvent(branch, "u_mixed"), createContext({ branchEntries: branch, model })) as CompactionOutput | undefined;
+		};
+		// 40 thumbnails (~3,000 encoded characters each) leave room for part of the text: the message is cut, kept whole otherwise.
+		const kept = await run(40);
+		const window = kept!.compaction.details.compactedWindow;
+		const users = window.filter((item) => (item as { role?: string }).role === "user" && !JSON.stringify(item).includes(SUMMARY_FRAME));
+		const newest = JSON.stringify(users.at(-1));
+		expect({ start: newest.includes("MIXED-START"), end: newest.includes("MIXED-END"), images: (newest.match(/input_image/g) ?? []).length })
+			.toEqual({ start: true, end: true, images: 40 });
+		// 90 thumbnails alone exceed the retained budget: nothing is sent and nothing is committed.
+		const stderr = spyOn(process.stderr, "write").mockImplementation(() => true);
+		let refused: unknown;
+		try {
+			refused = await run(90);
+			expect(stderr.mock.calls.map((call) => String(call[0])).join("")).toContain("newest user message cannot be kept");
+		} finally {
+			stderr.mockRestore();
+		}
+		expect(refused).toBeUndefined();
+		expect(requests).toHaveLength(0);
+	});
 });
 
 test("#25435: an unmanaged Responses provider keeps its ordinary fallback", async () => {
