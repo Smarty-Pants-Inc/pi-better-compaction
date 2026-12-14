@@ -4,7 +4,7 @@ import type { Message } from "@earendil-works/pi-ai";
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { ResponsesCompatibleRequestPayload } from "./runtime";
 import type { V2CompactionResult } from "./compact-client-v2";
-import { buildRetainedMessages } from "./retained-messages";
+import { buildRetainedMessages, buildRetainedMessagesBesideSummary, estimateItemTokens, RETAINED_MESSAGE_TOKEN_BUDGET } from "./retained-messages";
 import type { NativeCompactionRequestBody, ResponsesInputItem } from "./serializer";
 
 // Pi's projection uses four characters per token; pi-ai's no-usage and
@@ -169,7 +169,18 @@ type Plan = {
 	forcePrefix: boolean;
 	tokensBefore: number;
 	execute: (request: NativeCompactionRequestBody, split: boolean) => Promise<V2CompactionResult>;
+	/**
+	 * Pi's own text summary of the compacted range (it never rejects), read only once the native item has arrived;
+	 * it may already be under way. It opens the window, as Pi places its own summary, and counts against the
+	 * retained budget after the protected newest user message and before every other retained message.
+	 */
+	textSummary?: () => Promise<TextSummaryOutcome>;
 };
+
+export type TextSummaryOutcome = { ok: true; item: ResponsesInputItem; chars: number; summary: string } | { ok: false; reason: string };
+
+/** What the window carries beside the opaque item: a text summary (its text, size and position), or why not. */
+export type TextSummaryRecord = { ok: true; summary: string; chars: number; index: number } | { ok: false; reason: string };
 
 /**
  * Boundaries are serializer offsets, not inferred runs of function_call items:
@@ -223,6 +234,7 @@ export async function compactFittingPrefix(plan: Plan) {
 	let end = input.length;
 	let tail: ResponsesInputItem[] = [];
 	let retained: unknown[];
+	let prefix: ResponsesInputItem[] = [];
 	let result: V2CompactionResult;
 	const spills: { toolCallId: string; timestamp: number; index: number }[] = [];
 	while (true) {
@@ -247,7 +259,7 @@ export async function compactFittingPrefix(plan: Plan) {
 				} catch { throw boundary(); }
 			}
 		}
-		const prefix = input.slice(0, end);
+		prefix = input.slice(0, end);
 		retained = buildRetainedMessages(prefix, undefined, plan.maxItemTokens);
 		if (split && replayFrame + estimateInput([...retained, ...tail]) >= limit) throw boundary();
 		try {
@@ -265,8 +277,35 @@ export async function compactFittingPrefix(plan: Plan) {
 		if (split) throw boundary();
 		split = true;
 	}
-	const window = [...retained, result.compactionItem, ...tail];
+	let window = [...retained, result.compactionItem, ...tail];
 	if (replayFrame + estimateInput(window) >= limit) throw boundary();
-	for (const spill of spills) spill.index += retained.length + 1;
-	return { ok: true as const, result, window, retained: retained.length, end, split, spills };
+	// Pi's text summary opens the window, where Pi puts its own summary, so the model reads it beside the opaque
+	// item. The newest message the person wrote is reserved first: the summary takes the retained budget it leaves
+	// and the other retained messages get the rest, and a summary that would cut or drop that message is
+	// declined. An earlier summary it replaces is not retained again. A summary that does not fit leaves the
+	// window native-only, as it was.
+	let textSummary: TextSummaryRecord | undefined;
+	if (plan.textSummary) {
+		const outcome = await plan.textSummary();
+		if (!outcome.ok) textSummary = outcome;
+		else {
+			const tokens = estimateItemTokens(outcome.item);
+			const kept = tokens < RETAINED_MESSAGE_TOKEN_BUDGET
+				? buildRetainedMessagesBesideSummary(prefix, tokens, plan.maxItemTokens)
+				: undefined;
+			const candidate = kept && [outcome.item, ...kept, result.compactionItem, ...tail];
+			// Over the budget alone, or no room beside the protected newest user message.
+			if (!candidate) textSummary = { ok: false, reason: "over-budget" };
+			else if (replayFrame + estimateInput(candidate) >= limit) textSummary = { ok: false, reason: "no-room" };
+			else {
+				retained = kept!;
+				window = candidate;
+				textSummary = { ok: true, summary: outcome.summary, chars: outcome.chars, index: 0 };
+			}
+		}
+	}
+	// The items before the live tail: the text summary, if there is one, the retained messages and the opaque item.
+	const items = retained.length + (textSummary?.ok ? 2 : 1);
+	for (const spill of spills) spill.index += items;
+	return { ok: true as const, result, window, retained: retained.length, end, split, spills, textSummary };
 }

@@ -7,6 +7,17 @@
  * budget logic from codex-rs `compact_remote_v2.rs`.
  */
 
+/** Pi's compaction summary frame, as Pi shows its own summary to the model (core/messages COMPACTION_SUMMARY_PREFIX). */
+export const PI_COMPACTION_SUMMARY_PREFIX = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
+
+/** Whether an input item is a Pi compaction summary as Pi sends it (a user item in Pi's summary frame). */
+export function isCheckpointSummaryItem(item: unknown): boolean {
+	if (!isRecord(item) || item.role !== "user") return false;
+	const { content } = item;
+	const first = typeof content === "string" ? content : Array.isArray(content) && isRecord(content[0]) ? content[0].text : undefined;
+	return typeof first === "string" && first.startsWith(PI_COMPACTION_SUMMARY_PREFIX);
+}
+
 /** Token budget for retained messages (matches codex-rs RETAINED_MESSAGE_TOKEN_BUDGET). */
 export const RETAINED_MESSAGE_TOKEN_BUDGET = 65_536;
 
@@ -118,13 +129,46 @@ export function buildRetainedMessages(
 	budget: number = RETAINED_MESSAGE_TOKEN_BUDGET,
 	maxItemTokens: number = MAX_SINGLE_ITEM_TOKENS,
 ): unknown[] {
+	return selectRetained(input, budget, maxItemTokens, 0, false)!;
+}
+
+/**
+ * The retained messages beside a new text summary of `summaryTokens`. The protected newest user message is
+ * reserved first, exactly as without a summary; the summary takes what it leaves, and older messages get the
+ * rest. Undefined when the summary does not fit beside the protected message: the caller keeps the window
+ * without a summary rather than lose the newest instruction. An earlier summary the new one replaces is never
+ * retained (the newest user message aside).
+ */
+export function buildRetainedMessagesBesideSummary(
+	input: readonly unknown[],
+	summaryTokens: number,
+	maxItemTokens: number = MAX_SINGLE_ITEM_TOKENS,
+	budget: number = RETAINED_MESSAGE_TOKEN_BUDGET,
+): unknown[] | undefined {
+	return selectRetained(input, budget, maxItemTokens, summaryTokens, true);
+}
+
+function selectRetained(
+	input: readonly unknown[],
+	budget: number,
+	maxItemTokens: number,
+	reserve: number,
+	dropSummaries: boolean,
+): unknown[] | undefined {
 	let newestUser = -1;
-	for (let i = 0; i < input.length; i++) if (isRecord(input[i]) && (input[i] as Record<string, unknown>).role === "user") newestUser = i;
+	for (let i = 0; i < input.length; i++) {
+		if (!isRecord(input[i]) || (input[i] as Record<string, unknown>).role !== "user") continue;
+		// Beside a new summary, an earlier summary is no message a person wrote.
+		if (dropSummaries && isCheckpointSummaryItem(input[i])) continue;
+		newestUser = i;
+	}
 	// Filter to retained roles first.
 	const retained: Array<{ index: number; item: unknown; tokens: number }> = [];
 	for (let i = 0; i < input.length; i++) {
 		let item = input[i];
 		if (!isRetainedItem(item)) continue;
+		// A previous checkpoint's text summary is carried by the new checkpoint's summary, not retained again.
+		if (dropSummaries && i !== newestUser && isCheckpointSummaryItem(item)) continue;
 
 		let tokens = estimateItemTokens(item);
 		if (i === newestUser && tokens > Math.min(maxItemTokens, budget)) {
@@ -136,9 +180,11 @@ export function buildRetainedMessages(
 		retained.push({ index: i, item, tokens });
 	}
 
-	// Select from newest to oldest within what the newest user message leaves; that message is always kept.
+	// Select from newest to oldest within what the newest user message (and a summary beside it) leaves; that
+	// message is always kept.
 	const kept = retained.find((entry) => entry.index === newestUser);
-	let remaining = Math.max(0, budget - (kept?.tokens ?? 0));
+	let remaining = budget - (kept?.tokens ?? 0) - reserve;
+	if (remaining < 0) return reserve > 0 ? undefined : [];
 	const selected: typeof retained = kept ? [kept] : [];
 
 	for (let i = retained.length - 1; i >= 0; i--) {

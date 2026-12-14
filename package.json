@@ -34,6 +34,7 @@
   "files": [
     "index.ts",
     "src/anthropic-compaction.ts",
+    "src/checkpoint-summary.ts",
     "src/compact-client.ts",
     "src/compact-client-v2.ts",
     "src/compaction-affinity.ts",
