@@ -145,9 +145,9 @@ When pi triggers compaction (`session_before_compact`):
 
 After a **failed native compaction** (a refused or failed Anthropic or Responses request, an invalid result, a failed or throwing credential lookup for a supported route, or missing tool declarations; an API without native compaction is not a failure), the local summary is never passed off as a native checkpoint:
 - a content-free `pi-better-compaction.compaction-fallback` session entry records `{v, reason, provider, api, model, status, via}`;
-- a warning is shown in Pi's UI, or written to stderr when there is no UI. It states a fixed reason and HTTP status (for example `native compaction refused (HTTP 400); used a local summary by …`) and never includes provider error text;
+- a warning is shown in Pi's UI, or written to stderr when there is no UI (in Pi's RPC mode, whose client may drop notifications, it goes to both). It states a fixed reason and HTTP status (for example `native compaction refused (HTTP 400); used a local summary by …`) and never includes provider error text;
 - the summary is written by the configured `compactionModel`, or else by the current model through pi's `compact()`, at the endpoint (base URL and headers) the credential resolves to, and its details carry `fallback: true` and `fallbackReason`. Only if that also fails does pi's own default compaction run (`via: "pi-default"`, recorded before it).
-Managed launches that cancel instead of falling back are unchanged.
+Managed launches that cancel instead of falling back are unchanged. In a managed (route-bound) Anthropic launch, a manual `/compact` whose native summary fails or is refused is cancelled before any local summary is requested, because the launcher accepts only a signed checkpoint there: the entry records `via: "cancelled"` and the warning says no local summary was written. Automatic compaction in a managed launch keeps the marked local summary.
 
 Selection is by API type, not provider — any OpenAI-compatible proxy speaking a Responses API gets a native compact attempt. If the endpoint doesn't support it, the request fails and falls through to the configured fallback.
 
