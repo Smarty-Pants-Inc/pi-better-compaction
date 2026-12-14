@@ -239,30 +239,52 @@ function areEquivalentValues(left: unknown, right: unknown): boolean {
 // Match pruned output runs by call ID; all other items must stay unchanged. -- PI/gpt-6-astra
 /** @internal — exported for unit testing only */
 /**
- * Pi replays function calls with `status: "completed"` (pi#12367, OpenAI's own shape); earlier Pi
- * versions and this extension's serializer omit it. It is bookkeeping, not content, so alignment
- * ignores it; the replayed tail keeps Pi's actual items unchanged.
+ * Pi replays function and custom tool calls with `status: "completed"` (pi#12367, OpenAI's own shape);
+ * earlier Pi versions and this extension's serializer omit it. It is bookkeeping, not content, so
+ * alignment ignores it; the replayed tail keeps Pi's actual items unchanged.
  */
 function withoutReplayStatus(item: unknown): unknown {
-	return isRecord(item) && item.type === "function_call" ? { ...item, status: undefined } : item;
+	return isRecord(item) && (item.type === "function_call" || item.type === "custom_tool_call") ? { ...item, status: undefined } : item;
 }
+
+/**
+ * The tools this request sends as grammar (custom) tools: declared as `custom` in its tools or
+ * additional_tools, or already replayed by Pi as a custom_tool_call. Pi replays their calls and
+ * results with custom item types, so the expected projection must too (smarty-dev#25624).
+ */
+function grammarToolNames(payload: ResponsesCompatibleRequestPayload): ReadonlySet<string> {
+	const names = new Set<string>();
+	const declare = (tools: unknown) => {
+		if (!Array.isArray(tools)) return;
+		for (const tool of tools) if (isRecord(tool) && tool.type === "custom" && typeof tool.name === "string") names.add(tool.name);
+	};
+	declare((payload as { tools?: unknown }).tools);
+	for (const item of Array.isArray(payload.input) ? payload.input : []) {
+		if (isAdditionalToolsItem(item)) declare(item.tools);
+		else if (isRecord(item) && item.type === "custom_tool_call" && typeof item.name === "string") names.add(item.name);
+	}
+	return names;
+}
+
+const isToolOutput = (item: unknown): item is Record<string, unknown> =>
+	isRecord(item) && (item.type === "function_call_output" || item.type === "custom_tool_call_output");
 
 export function alignPrunedInput(actual: readonly unknown[], expected: readonly unknown[]): number[] | undefined {
 	const indices: number[] = [];
 	let actualIndex = 0;
 	for (let expectedIndex = 0; expectedIndex < expected.length;) {
 		const item = expected[expectedIndex];
-		if (isRecord(item) && item.type === "function_call_output") {
+		if (isToolOutput(item)) {
 			const outputs = new Map<string, number>();
 			while (expectedIndex < expected.length) {
 				const output = expected[expectedIndex];
-				if (!isRecord(output) || output.type !== "function_call_output") break;
+				if (!isToolOutput(output)) break;
 				if (typeof output.call_id !== "string" || outputs.has(output.call_id)) return undefined;
 				outputs.set(output.call_id, expectedIndex++);
 			}
 			while (actualIndex < actual.length) {
 				const output = actual[actualIndex];
-				if (!isRecord(output) || output.type !== "function_call_output") break;
+				if (!isToolOutput(output)) break;
 				const index = typeof output.call_id === "string" ? outputs.get(output.call_id) : undefined;
 				if (index === undefined || !areEquivalentValues(
 					{ ...output, output: undefined },
@@ -478,9 +500,10 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 	}
 	const compactionSummaryMessage = createCompactionSummaryAgentMessage(args.compactionEntry);
 	const history = [compactionSummaryMessage, ...preCompactionKeptMessages, ...postCompactionTailMessages];
+	const grammarTools = grammarToolNames(args.payload);
 	const projectHistory = (matchLegacyThinking = false) => {
 		const sectionUpdates = edgePreamble ? undefined : new Map<number, ResponsesInputMessageItem>();
-		const input = serializeMessagesToResponsesInput(args.model, history, { sectionUpdates, matchLegacyThinking });
+		const input = serializeMessagesToResponsesInput(args.model, history, { sectionUpdates, matchLegacyThinking, grammarTools });
 		const freshPreamble = edgePreamble ?? extractFreshAuthoritativePreamble(args.payload, sectionUpdates);
 		if (!freshPreamble) return undefined;
 		return {

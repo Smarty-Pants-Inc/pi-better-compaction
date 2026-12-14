@@ -1885,3 +1885,52 @@ test("Copilot persists resolved OAuth identity and replays compatible signed his
 	expect(nextRequest.input).toContainEqual({ type: "compaction", encrypted_content: "test-opaque-state" });
 	expect(JSON.stringify(nextRequest.input.at(-1))).toContain("Also retain this new tail");
 });
+
+// smarty-dev#25624: a Responses model with grammar tools (Pi's codemode) sends those calls as
+// custom_tool_call / custom_tool_call_output. A native checkpoint whose kept window holds such a
+// call must still replay; a mismatch aborts every later request of the session.
+// Pi 1.10 (the pinned 50c8fb1c) also replays every call with status "completed"; 0.87 omits it.
+test.each([false, true])("native replay keeps a kept grammar-tool call (custom_tool_call) and does not abort (replay status %p)", async (status) => {
+	const model = { ...defaultModel, compat: { supportsMidConvoSystemMessages: true } };
+	const window = [{ type: "compaction", encrypted_content: "current window" }];
+	const page = createUserEntry("page3", "PAGE 3 text. Reply PAGE 3 RECEIVED.");
+	const call = createAssistantEntry("call", [
+		{ type: "thinking", thinking: "", thinkingSignature: JSON.stringify(reasoning) },
+		createToolCallBlock("call_cm", "codemode", { code: "return paperclip.complete();" }, "ctc_cm"),
+	], model, "toolUse");
+	const result = createToolResultEntry("result", "call_cm|ctc_cm", "codemode", "Completion report accepted.");
+	const checkpoint = {
+		...createCompactionEntry({ id: "checkpoint", firstKeptEntryId: page.id, compactedWindow: window }),
+		systemMessage: { role: "system", content: "", sections: { skills: "<skills>original</skills>" }, timestamp: 1 },
+	};
+	checkpoint.details!.strategy = NATIVE_COMPACTION_STRATEGY_V2;
+	const branch = [
+		createUserEntry("page2", "PAGE 2 text."), createAssistantEntry("answer2", [createTextBlock("PAGE 2 RECEIVED", "final_answer")]),
+		page, call, result, checkpoint,
+	];
+	const codemode = { type: "custom", name: "codemode", description: "Run code", format: { type: "grammar", syntax: "lark", definition: "start: /.+/" } };
+	const request = () => {
+		const projection = buildSessionContext(
+			branch.map((entry, i) => ({ ...entry, parentId: branch[i - 1]?.id ?? null })) as never,
+		);
+		// Pi's own Responses serializer with codemode as a grammar tool, as on gpt-6-luna.
+		const input = convertResponsesMessages(model as never, { messages: convertToLlm(projection.messages) } as never,
+			new Set([model.provider]), { ...model.compat, grammarToolInputProperties: new Map([["codemode", "code"]]) } as never);
+		return { model: model.id, tools: [codemode],
+			input: status ? input.map((item: any) => item.type === "custom_tool_call" ? { ...item, status: "completed" } : item) : input };
+	};
+	const { beforeProviderRequest } = await loadHookHarness();
+	let aborted = false;
+	const ctx = { ...createContext({ model, branchEntries: branch }), abort: () => { aborted = true; } };
+	const payload = request();
+	expect(payload.input.map((item: any) => item.type)).toContain("custom_tool_call");
+	const wire = await beforeProviderRequest({ payload }, ctx) as any;
+	expect(aborted).toBe(false);
+	// The checkpoint covers the kept call; nothing of Pi's placeholder goes out.
+	expect(wire).toEqual({ ...payload, input: [payload.input[0], ...window] });
+	// The next turn on the same session replays too (the live case aborted every later request).
+	branch.push(createUserEntry("next", "Reply with exactly: FOLLOWUP OK"));
+	const next = request();
+	expect(await beforeProviderRequest({ payload: next }, ctx)).toEqual({ ...next, input: [next.input[0], ...window, ...next.input.slice(-1)] });
+	expect(aborted).toBe(false);
+});

@@ -87,6 +87,21 @@ export type ResponsesFunctionCallOutputItem = {
 	output: ResponsesInputContentItem[] | string;
 };
 
+/** Pi replays a grammar tool's call as a custom tool call (pi-ai openai-responses-shared). */
+export type ResponsesCustomToolCallItem = {
+	type: "custom_tool_call";
+	id?: string;
+	call_id: string;
+	name: string;
+	input: string;
+};
+
+export type ResponsesCustomToolCallOutputItem = {
+	type: "custom_tool_call_output";
+	call_id: string;
+	output: ResponsesInputContentItem[] | string;
+};
+
 export type ResponsesReasoningItem = Record<string, unknown>;
 
 export type ResponsesInputItem =
@@ -94,6 +109,8 @@ export type ResponsesInputItem =
 	| ResponsesAssistantOutputItem
 	| ResponsesFunctionCallItem
 	| ResponsesFunctionCallOutputItem
+	| ResponsesCustomToolCallItem
+	| ResponsesCustomToolCallOutputItem
 	| ResponsesReasoningItem;
 
 export type NativeCompactionRequestBody = {
@@ -122,6 +139,11 @@ export type SerializeResponsesMessagesOptions = {
 	sectionUpdates?: Map<number, ResponsesInputMessageItem>;
 	/** Parity comparison only: match older Pi's readable foreign thinking items. */
 	matchLegacyThinking?: boolean;
+	/**
+	 * Tools Pi sends as grammar (custom) tools in this request. Pi replays their calls and results as
+	 * custom_tool_call / custom_tool_call_output, not function calls (smarty-dev#25624).
+	 */
+	grammarTools?: ReadonlySet<string>;
 };
 
 export type ResponsesParityReport = {
@@ -210,7 +232,7 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 		}
 
 		if (message.role === "assistant") {
-			const items = serializeAssistantMessage(model, message, messageIndex, options.matchLegacyThinking);
+			const items = serializeAssistantMessage(model, message, messageIndex, options.matchLegacyThinking, options.grammarTools);
 			if (items.length > 0) {
 				input.push(...items);
 				messageIndex++;
@@ -219,7 +241,7 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 		}
 
 		if (message.role === "toolResult") {
-			input.push(serializeToolResultMessage(message, model));
+			input.push(serializeToolResultMessage(message, model, options.grammarTools));
 			messageIndex++;
 			continue;
 		}
@@ -397,6 +419,7 @@ function serializeAssistantMessage(
 	message: AssistantMessage,
 	messageIndex: number,
 	matchLegacyThinking = false,
+	grammarTools?: ReadonlySet<string>,
 ): ResponsesInputItem[] {
 	const items: ResponsesInputItem[] = [];
 	const sameModel = message.provider === model.provider && message.api === model.api && message.model === model.id;
@@ -430,6 +453,18 @@ function serializeAssistantMessage(
 		}
 
 		const [callId, rawItemId] = block.id.split("|");
+		const grammarInput = grammarTools?.has(block.name) ? grammarToolInput(block.arguments) : undefined;
+		if (grammarInput !== undefined) {
+			items.push({
+				type: "custom_tool_call",
+				// custom_tool_call item IDs are ctc_*; Pi drops any other.
+				id: sameModel && rawItemId?.startsWith("ctc_") ? rawItemId : undefined,
+				call_id: callId,
+				name: block.name,
+				input: sanitizeSurrogates(grammarInput),
+			});
+			continue;
+		}
 		items.push({
 			type: "function_call",
 			// Item IDs are specific to the model and item type (ctc_* is not a function_call).
@@ -443,10 +478,22 @@ function serializeAssistantMessage(
 	return items;
 }
 
+/**
+ * Pi stores a grammar tool's call as one string argument (its grammar input property) and replays
+ * that string. Any other shape has no single input to replay, so it stays a function call.
+ */
+function grammarToolInput(argumentsObject: unknown): string | undefined {
+	if (!argumentsObject || typeof argumentsObject !== "object" || Array.isArray(argumentsObject)) return undefined;
+	const values = Object.values(argumentsObject);
+	return values.length === 1 && typeof values[0] === "string" ? values[0] : undefined;
+}
+
 function serializeToolResultMessage<TApi extends Api>(
 	message: ToolResultMessage,
 	model: Model<TApi>,
-): ResponsesFunctionCallOutputItem {
+	grammarTools?: ReadonlySet<string>,
+): ResponsesFunctionCallOutputItem | ResponsesCustomToolCallOutputItem {
+	const type = grammarTools?.has(message.toolName) ? "custom_tool_call_output" : "function_call_output";
 	const [callId] = (message.toolCallId ?? "").split("|");
 	const contentItems = normalizeToolResultContent(message.content);
 	const textOutput = contentItems
@@ -472,14 +519,14 @@ function serializeToolResultMessage<TApi extends Api>(
 			});
 		}
 		return {
-			type: "function_call_output",
+			type,
 			call_id: callId,
 			output,
 		};
 	}
 
 	return {
-		type: "function_call_output",
+		type,
 		call_id: callId,
 		output: hasText ? textOutput : "(see attached image)",
 	};
