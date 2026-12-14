@@ -4,6 +4,7 @@ import {
 	type ExtensionContext,
 	type SessionBeforeCompactEvent,
 } from "@earendil-works/pi-coding-agent";
+import type { AssistantMessage, AssistantMessageEventStream } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { normalizeBaseUrl } from "./runtime";
 import type { ExtensionConfig } from "./types";
@@ -21,6 +22,7 @@ export type NativeFallbackFailureReason =
 	| "auth-failed"
 	| "aborted"
 	| "empty-summary"
+	| "refused-summary"
 	| "compact-failed";
 
 export type NativeFallbackResult =
@@ -41,6 +43,7 @@ export type NativeFallbackResult =
 
 /** pi's exported native compact(); injectable for tests. */
 export type NativeCompactFn = typeof compact;
+type NativeStreamFn = NonNullable<Parameters<NativeCompactFn>[7]>;
 
 type ResolvedAuth =
 	| { ok: true; apiKey?: string; headers?: Record<string, string | null>; baseUrl?: string; env?: Record<string, string> }
@@ -86,6 +89,36 @@ function toErrorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
+// Pi accepts any completed reply as the summary. A Responses refusal reaches it as ordinary
+// text; only the provider's event stream marks it (an escaped quote cannot match here).
+const REFUSAL_EVENT = /"type"\s*:\s*"(?:response\.refusal\.(?:delta|done)|refusal)"/;
+
+/** Pi's summary requests through the host's own model stream, keeping each reply and a refusal mark. */
+function checkedStream(ctx: ExtensionContext) {
+	const registry = ctx.modelRegistry as { streamSimple?: (...args: Parameters<NativeStreamFn>) => AssistantMessageEventStream };
+	if (typeof registry.streamSimple !== "function") return undefined;
+	const replies: Promise<AssistantMessage>[] = [];
+	const refusals: Promise<boolean>[] = [];
+	const streamFn: NativeStreamFn = (model, context, options) => {
+		const send = options?.fetch ?? globalThis.fetch;
+		const stream = registry.streamSimple!(model, context, { ...options, fetch: (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+			const response = await send(input, init);
+			if (!response.body) return response;
+			const [body, copy] = response.body.tee();
+			refusals.push(new Response(copy).text().then(text => REFUSAL_EVENT.test(text), () => false));
+			return new Response(body, response);
+		}) as typeof fetch });
+		replies.push(stream.result());
+		return stream;
+	};
+	const rejected = async (): Promise<"empty-summary" | "refused-summary" | undefined> => {
+		if ((await Promise.all(refusals)).some(Boolean)) return "refused-summary";
+		const accepted = (await Promise.all(replies)).filter(reply => reply.stopReason !== "error" && reply.stopReason !== "aborted");
+		return accepted.some(reply => !reply.content.some(block => block.type === "text" && block.text.trim())) ? "empty-summary" : undefined;
+	};
+	return { streamFn, rejected };
+}
+
 /**
  * Run pi's native compaction method with the user-configured compaction model.
  *
@@ -104,9 +137,29 @@ export async function runNativeFallbackCompaction(args: {
 	compactFn?: NativeCompactFn;
 	sessionId?: string;
 	currentModel?: { thinkingLevel?: ThinkingLevel };
+	/** Pi's own summary with the current model, checked before it replaces the conversation. */
+	piSummary?: { thinkingLevel?: ThinkingLevel };
 }): Promise<NativeFallbackResult> {
 	const { ctx, event, config } = args;
 	const compactFn = args.compactFn ?? compact;
+	if (args.piSummary) {
+		const model = ctx.model;
+		const checked = checkedStream(ctx);
+		if (!model) return { ok: false, reason: "model-not-found" };
+		if (!checked) return { ok: false, reason: "compact-failed", errorMessage: "the host exposes no model stream" };
+		try {
+			// As Pi summarizes: the host's stream resolves auth; no routing session id.
+			const result = await compactFn(event.preparation, model, undefined, undefined, event.customInstructions,
+				event.signal, args.piSummary.thinkingLevel, checked.streamFn);
+			if (event.signal.aborted) return { ok: false, reason: "aborted" };
+			const reason = await checked.rejected();
+			if (reason) return { ok: false, reason };
+			return { ok: true, result, model: { provider: model.provider, id: model.id }, usage: result.usage };
+		} catch (error) {
+			if (event.signal.aborted || isAbortError(error)) return { ok: false, reason: "aborted" };
+			return { ok: false, reason: "compact-failed", errorMessage: toErrorMessage(error) };
+		}
+	}
 
 	const spec = config.compactionModel?.trim();
 	const current = args.currentModel && ctx.model ? ctx.model : undefined;
