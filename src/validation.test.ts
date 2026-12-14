@@ -1648,6 +1648,35 @@ test("a mid-turn V2 compaction keeps the newest user turn even when it exceeds t
 	expect(users.at(-1)).toEqual({ role: "user", content: [{ type: "input_text", text: page(3, 163_950) }] });
 	const page3 = replay.input.indexOf(users.at(-1));
 	expect(page3).toBeLessThan(replay.input.findIndex((item) => (item as { type?: string }).type === "compaction"));
+
+	// Pi compacts again in the same tool turn, after further tool rounds and before any reply: no message a
+	// person wrote follows the previous checkpoint, so the turn being continued is still page 3, and every
+	// later checkpoint must carry it whole as well, never the seed in its place.
+	let replayed = branchEntries;
+	for (const n of [2, 3]) {
+		const rounds: TestSessionEntry[] = [];
+		for (const r of [1, 2]) {
+			const call = createToolCallBlock(`call_c${n}_${r}`, "read", { path: `rows${n}_${r}.txt` });
+			rounds.push(
+				createAssistantEntry(`c${n}_${r}_call`, [call], model, "toolUse"),
+				createToolResultEntry(`c${n}_${r}_result`, call.id, call.name, `TEST rows ${n}.${r} ` + "r".repeat(60_000)),
+			);
+		}
+		const before = [...replayed, ...rounds];
+		const again = await sessionBeforeCompact({ ...event, preparation: {
+			...event.preparation, firstKeptEntryId: rounds[0]!.id, tokensBefore: 100_000,
+		} }, createContext({ model, branchEntries: before })) as typeof result;
+		expect(v2CompactCalls).toHaveLength(n);
+		const next: TestSessionEntry = { type: "compaction", id: `cp${n}`, timestamp: nextTimestamp(), ...again.compaction };
+		replayed = [...before, next];
+		const nextPayload = await buildPiReplayPayload({ model, instructions: "instructions", freshPreamble: "fresh", branchEntries: replayed, compactionEntry: next });
+		const nextReplay = await beforeProviderRequest({ payload: nextPayload }, createContext({ model, branchEntries: replayed })) as { input: unknown[] };
+		const nextUsers = nextReplay.input.filter((item) => (item as { role?: string }).role === "user");
+		expect(label(nextUsers.at(-1))).toContain("TEST inventory page 3");
+		expect(nextUsers.at(-1)).toEqual({ role: "user", content: [{ type: "input_text", text: page(3, 163_950) }] });
+		expect(nextReplay.input.indexOf(nextUsers.at(-1))).toBeLessThan(
+			nextReplay.input.findIndex((item) => (item as { type?: string }).type === "compaction"));
+	}
 });
 
 test("route limits default to Pi's window and never undercut the compaction threshold", () => {
