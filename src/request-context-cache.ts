@@ -1,5 +1,5 @@
 import type { ResponsesCompatibleRequestPayload } from "./runtime";
-import { grammarToolsFromPayload, type GrammarTools } from "./serializer";
+import { grammarToolsFromPayload, payloadShowsStoppedReplies, type GrammarTools } from "./serializer";
 
 /**
  * Fields the latest codex_rs CompactionInput accepts beyond model/input/instructions.
@@ -21,7 +21,12 @@ type CachedRequestContext = {
 	extras: CompactionRequestExtras;
 	/** Not sent: how Pi represents grammar-tool calls in this session's requests (smarty-dev#25624). */
 	grammarTools: GrammarTools;
+	/** Not sent: this session's requests show aborted replies as stopped replies (smarty-dev#25654). */
+	stoppedReplies: boolean;
 };
+
+/** How to rebuild this session's history so it matches what Pi sends: one projection for every rebuild site. */
+export type HistoryProjection = { grammarTools?: GrammarTools; stoppedReplies: boolean };
 
 let cached: CachedRequestContext | undefined;
 
@@ -56,11 +61,14 @@ export function rememberRequestContext(payload: ResponsesCompatibleRequestPayloa
 			extras.text = structuredClone(payload.text);
 		}
 
+		// A session's context hooks do not change: once its requests show a stopped reply, keep that.
+		const sameSession = cached?.model === payload.model && cached.sessionId === sessionId;
 		cached = {
 			model: payload.model,
 			sessionId,
 			extras,
 			grammarTools: grammarToolsFromPayload(payload),
+			stoppedReplies: payloadShowsStoppedReplies(payload) || (sameSession && cached!.stoppedReplies),
 		};
 	} catch {
 		cached = undefined;
@@ -72,9 +80,14 @@ export function rememberRequestContext(payload: ResponsesCompatibleRequestPayloa
  * request rebuilt from the session must write their calls as Pi does; before any request, none are known.
  */
 export function getGrammarTools(model: string, sessionId?: string): GrammarTools | undefined {
-	if (!cached || cached.model !== model) return undefined;
-	if (cached.sessionId !== undefined && sessionId !== undefined && cached.sessionId !== sessionId) return undefined;
-	return cached.grammarTools;
+	return getHistoryProjection(model, sessionId).grammarTools;
+}
+
+/** The projection learned from the latest live request for the same model (and session); stock when none. */
+export function getHistoryProjection(model: string, sessionId?: string): HistoryProjection {
+	if (!cached || cached.model !== model) return { stoppedReplies: false };
+	if (cached.sessionId !== undefined && sessionId !== undefined && cached.sessionId !== sessionId) return { stoppedReplies: false };
+	return { grammarTools: cached.grammarTools, stoppedReplies: cached.stoppedReplies };
 }
 
 /** Return cached extras when they were captured for the same model (and session, when known). */

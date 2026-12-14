@@ -146,7 +146,58 @@ export type SerializeResponsesMessagesOptions = {
 	 * custom_tool_call / custom_tool_call_output, not function calls (smarty-dev#25624).
 	 */
 	grammarTools?: GrammarTools;
+	/**
+	 * Show aborted replies as the Paperclip Pi driver's stopped-reply context hook does (smarty-dev#25654):
+	 * a session whose live requests carry them must be rebuilt the same way everywhere.
+	 */
+	stoppedReplies?: boolean;
 };
+
+/**
+ * The Paperclip Pi driver's stopped-reply projection (paperclip-integration
+ * packages/paperclip-pi-driver/src/drivers/pi/environment.ts, STOPPED_REPLY_EXTENSION). Pi's context hook
+ * shows each aborted reply to the model as its shown text plus "Stopped." (or "Stopped." alone) and drops
+ * the driver's stopped-reply notes. These constants and projectStoppedReplies are the single definition here;
+ * the driver's own test checks its hook against them.
+ */
+export const STOPPED_REPLY_TEXT = "Stopped.";
+export const STOPPED_REPLY_SEPARATOR = "\n\n";
+export const STOPPED_REPLY_NOTE = "paperclip-stopped-reply";
+
+function isAbortedReply(message: AgentMessage): message is AssistantMessage {
+	return message.role === "assistant" && (message as AssistantMessage).stopReason === "aborted";
+}
+
+function isStoppedReplyNote(message: AgentMessage): boolean {
+	return (message as { role?: string }).role === "custom" &&
+		(message as { customType?: string }).customType === STOPPED_REPLY_NOTE;
+}
+
+/** True when `messages` hold something the stopped-reply projection changes. */
+export function hasStoppedReplies(messages: readonly AgentMessage[]): boolean {
+	return messages.some((message) => isAbortedReply(message) || isStoppedReplyNote(message));
+}
+
+/** The driver's projection, on copies: the session's own messages stay unchanged. */
+export function projectStoppedReplies(messages: readonly AgentMessage[]): AgentMessage[] {
+	return messages.filter((message) => !isStoppedReplyNote(message)).map((message) => {
+		if (!isAbortedReply(message)) return message;
+		const shown = (message.content ?? []).flatMap((block) => (block.type === "text" ? [block.text] : [])).join("").trim();
+		const { errorMessage: _errorMessage, ...rest } = message;
+		const text = shown ? `${shown}${STOPPED_REPLY_SEPARATOR}${STOPPED_REPLY_TEXT}` : STOPPED_REPLY_TEXT;
+		return { ...rest, content: [{ type: "text", text }], stopReason: "stop" } as AssistantMessage;
+	});
+}
+
+/** Whether a live request shows a stopped reply: an assistant message whose text the projection made. */
+export function payloadShowsStoppedReplies(payload: { input?: unknown }): boolean {
+	if (!Array.isArray(payload.input)) return false;
+	return payload.input.some((item) => {
+		if (!isPlainRecord(item) || item.role !== "assistant" || !Array.isArray(item.content)) return false;
+		const text = item.content.map((part: unknown) => (isPlainRecord(part) && typeof part.text === "string" ? part.text : "")).join("");
+		return text === STOPPED_REPLY_TEXT || text.endsWith(`${STOPPED_REPLY_SEPARATOR}${STOPPED_REPLY_TEXT}`);
+	});
+}
 
 /**
  * What a request shows about Pi's grammar (custom) tools: their names, and the input Pi sent for each
@@ -219,12 +270,14 @@ export function serializeMessagesToCompactRequest<TApi extends Api>(args: {
 	instructions: string;
 	messageStarts?: Map<number, Message>;
 	grammarTools?: GrammarTools;
+	stoppedReplies?: boolean;
 }): NativeCompactionRequestBody {
 	return {
 		model: args.model.id,
 		input: serializeMessagesToResponsesInput(args.model, args.messages, {
 			messageStarts: args.messageStarts,
 			grammarTools: args.grammarTools,
+			stoppedReplies: args.stoppedReplies,
 		}),
 		instructions: sanitizeSurrogates(args.instructions),
 	};
@@ -244,7 +297,7 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 	messages: AgentMessage[],
 	options: SerializeResponsesMessagesOptions = {},
 ): ResponsesInputItem[] {
-	const llmMessages = convertToLlm(messages);
+	const llmMessages = convertToLlm(options.stoppedReplies ? projectStoppedReplies(messages) : messages);
 	const transformedMessages = transformMessagesForResponses(llmMessages, !!options.messageStarts);
 	const input: ResponsesInputItem[] = [];
 

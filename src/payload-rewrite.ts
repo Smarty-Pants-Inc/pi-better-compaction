@@ -7,6 +7,7 @@ import {
 	compareResponsesInputParity,
 	type GrammarTools,
 	grammarToolsFromPayload,
+	hasStoppedReplies,
 	serializeMessagesToResponsesInput,
 	type ResponsesInputContentItem,
 	type ResponsesInputItem,
@@ -406,10 +407,14 @@ export function collectLiveTailMessages(entries: readonly SessionEntry[]): Agent
 
 export function serializeLiveTailToResponsesInput<TApi extends Api>(args: {
 	grammarTools?: GrammarTools;
+	stoppedReplies?: boolean;
 	model: Model<TApi>;
 	entries: readonly SessionEntry[];
 }): ResponsesInputItem[] {
-	return serializeMessagesToResponsesInput(args.model, collectLiveTailMessages(args.entries), { grammarTools: args.grammarTools });
+	return serializeMessagesToResponsesInput(args.model, collectLiveTailMessages(args.entries), {
+		grammarTools: args.grammarTools,
+		stoppedReplies: args.stoppedReplies,
+	});
 }
 
 function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
@@ -485,31 +490,44 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 	const compactionSummaryMessage = createCompactionSummaryAgentMessage(args.compactionEntry);
 	const history = [compactionSummaryMessage, ...preCompactionKeptMessages, ...postCompactionTailMessages];
 	const grammarTools = grammarToolsFromPayload(args.payload);
-	const projectHistory = (matchLegacyThinking = false) => {
+	const projectHistory = (matchLegacyThinking = false, stoppedReplies = false) => {
 		const sectionUpdates = edgePreamble ? undefined : new Map<number, ResponsesInputMessageItem>();
-		const input = serializeMessagesToResponsesInput(args.model, history, { sectionUpdates, matchLegacyThinking, grammarTools });
+		const input = serializeMessagesToResponsesInput(args.model, history, {
+			sectionUpdates, matchLegacyThinking, grammarTools, stoppedReplies,
+		});
 		const freshPreamble = edgePreamble ?? extractFreshAuthoritativePreamble(args.payload, sectionUpdates);
 		if (!freshPreamble) return undefined;
 		return {
 			freshPreamble,
 			matchLegacyThinking,
+			stoppedReplies,
 			originalPiReplayInput: [...freshPreamble.leadingInput, ...input, ...freshPreamble.trailingInput],
 		};
 	};
 
-	let projection = projectHistory();
-	// Older Pi adds one assistant item per readable foreign thinking block,
-	// shifting later ids and section offsets. Still require exact alignment below.
-	if (!projection || projection.originalPiReplayInput.length < args.payload.input.length) {
-		const legacy = projectHistory(true);
-		if (legacy?.originalPiReplayInput.length === args.payload.input.length) {
-			projection = legacy;
+	// Candidates, in order: stock; older Pi's readable foreign thinking items, which shift later ids and
+	// section offsets; and, when the history holds an aborted reply, each again as the Paperclip Pi driver
+	// shows stopped replies (smarty-dev#25654). A candidate is used only if it aligns exactly; one whose
+	// preamble cannot be validated is skipped, not fatal, since a stopped reply shifts section offsets too.
+	const candidates = [[false, false], [true, false], ...(hasStoppedReplies(history) ? [[false, true], [true, true]] : [])];
+	let projection: ReturnType<typeof projectHistory>;
+	let originalIndices: number[] | undefined;
+	let firstProjection: ReturnType<typeof projectHistory>;
+	for (const [legacy, stopped] of candidates) {
+		const candidate = projectHistory(legacy, stopped);
+		if (!candidate) continue;
+		firstProjection ??= candidate;
+		const indices = alignPrunedInput(args.payload.input, candidate.originalPiReplayInput);
+		if (indices) {
+			projection = candidate;
+			originalIndices = indices;
+			break;
 		}
 	}
-	if (!projection) return { ok: false, reason: "unsupported-instructions" };
-	const { freshPreamble, originalPiReplayInput, matchLegacyThinking } = projection;
+	if (!firstProjection) return { ok: false, reason: "unsupported-instructions" };
+	projection ??= firstProjection;
+	const { freshPreamble, originalPiReplayInput, matchLegacyThinking, stoppedReplies } = projection;
 
-	const originalIndices = alignPrunedInput(args.payload.input, originalPiReplayInput);
 	if (!originalIndices) {
 		const parity = compareResponsesInputParity(args.payload.input, originalPiReplayInput);
 		return {
@@ -528,12 +546,14 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 	const compactionSummaryCount = serializeMessagesToResponsesInput(args.model, [compactionSummaryMessage]).length;
 	const preCompactionKeptCount = serializeMessagesToResponsesInput(args.model, preCompactionKeptMessages, {
 		matchLegacyThinking,
+		stoppedReplies,
 	}).length;
 	const tailStartIndex = freshPreambleCount + compactionSummaryCount + preCompactionKeptCount;
 	const tailEndIndex = originalPiReplayInput.length - trailingPreambleCount;
 	// The projection is for comparison only. Preserve Pi's actual live tail verbatim.
+	const aligned = originalIndices;
 	const actualSlice = (start: number, end: number) => cloneResponsesInputSlice(
-		args.payload.input.filter((_, index) => originalIndices[index] >= start && originalIndices[index] < end),
+		args.payload.input.filter((_, index) => aligned[index] >= start && aligned[index] < end),
 	);
 	const actualCompactionSummary = actualSlice(freshPreambleCount, freshPreambleCount + compactionSummaryCount);
 	const actualPreCompactionKeptWindow = actualSlice(freshPreambleCount + compactionSummaryCount, tailStartIndex);
