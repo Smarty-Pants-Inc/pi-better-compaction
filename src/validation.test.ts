@@ -1609,7 +1609,11 @@ test("V2 compacts through the last user, then replays every sibling and its outp
 	expect(replay.max_output_tokens).toBe(16); // No route override: preserve Pi's allowance.
 });
 
-test("a mid-turn V2 compaction keeps the newest user turn even when it exceeds the per-item cap", async () => {
+test("recorded failure, test sessions 01a27387 and 01a27392: a newest pasted page is not dropped by a compaction inside a tool turn, so the model never answers an older message", async () => {
+	// Regression for a recorded failure in test sessions 01a27387 and 01a27392: a compaction inside a tool
+	// turn dropped the newest pasted page, which was over the per-item cap, so after the checkpoint the model
+	// answered an older message as if it were the latest one. This test replays that recorded shape, then
+	// compacts twice more in the same tool turn.
 	// The recorded shape: a seed, then three pages of ~165k characters each, each over the default
 	// 32,768-token (131,072-character) per-item cap. Pi compacts after page 3's tool result and keeps
 	// from page 3; the native window replaces that kept range, so it must still carry page 3.

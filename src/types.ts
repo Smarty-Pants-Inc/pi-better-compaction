@@ -60,8 +60,12 @@ export type ExtensionConfig = {
 	 */
 	compactionVersion: CompactionVersion;
 	/**
-	 * Streaming compaction protocol only: a user/developer/system message estimated above this many tokens is not kept
-	 * beside the compaction blob. Default 32768, so a host's long first prompt envelope is kept.
+	 * Streaming compaction protocol only: an older user/developer/system message estimated above this many tokens is
+	 * not kept beside the compaction blob. Default 32768, so a host's long first prompt envelope is kept. The newest
+	 * message the user wrote (by provenance) is not subject to this cap: it stays whole while it fits the 65,536-token
+	 * retained budget and is cut, on character boundaries, only beyond that budget. Each checkpoint records its
+	 * position (`details.newestUserIndex`) for the next compaction, which falls back to the previous window's last
+	 * user item for an older checkpoint without it.
 	 */
 	retainedMessageMaxItemTokens: number;
 	notifyOnLoad: boolean;
