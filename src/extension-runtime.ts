@@ -468,6 +468,7 @@ async function runResponsesV2Compact(
 	inline?: { history: unknown[]; frame: number; limit: number },
 ): Promise<ResponsesCompactOutcome> {
 	let starts = new Map<number, Message>();
+	let previousUser: number | undefined;
 	// Rebuild history as this session's live requests show it (grammar-tool calls, stopped replies), so an
 	// inline history aligns and a split tail keeps Pi's item types (tracker #25624, #25654).
 	const projection = getHistoryProjection(runtime.model, getSessionId(ctx));
@@ -490,6 +491,7 @@ async function runResponsesV2Compact(
 	// One projection for every rebuild: grammar-tool calls and stopped replies as this session's requests show them.
 	const build = (stoppedReplies: boolean): NativeCompactionRequestBody | undefined => {
 		starts = new Map<number, Message>();
+		previousUser = undefined;
 		if (latestNativeCompaction.ok) {
 			requestSource = "latest-native-replay";
 			const { entry } = latestNativeCompaction;
@@ -508,6 +510,8 @@ async function runResponsesV2Compact(
 			}
 			const previous = cloneOpaqueWindow(entry.details.compactedWindow) as ResponsesInputItem[];
 			starts = new Map([...starts].map(([i, message]) => [previous.length + i, message]));
+			// The previous checkpoint keeps the newest user message it continued as its last user item.
+			for (let i = 0; i < previous.length; i++) if ((previous[i] as { role?: unknown }).role === "user") previousUser = i;
 			return { model: runtime.currentModel.id, input: [...previous, ...tail], instructions };
 		}
 		if (
@@ -590,7 +594,7 @@ async function runResponsesV2Compact(
 		}
 	}
 	const fitted = await compactFittingPrefix({
-		ctx, model: runtime.currentModel, request, starts, limit,
+		ctx, model: runtime.currentModel, request, starts, limit, previousUser,
 		maxItemTokens: config.retainedMessageMaxItemTokens,
 		tokensBefore: event.preparation.tokensBefore,
 		forcePrefix: !!inline || recovery,

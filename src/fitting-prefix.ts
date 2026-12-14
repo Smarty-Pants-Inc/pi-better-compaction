@@ -160,6 +160,8 @@ export async function retainOutput(ctx: ExtensionContext, item: ResponsesInputIt
 type Plan = {
 	request: NativeCompactionRequestBody;
 	starts: Map<number, Message>;
+	// The newest user item of a prepended previous checkpoint, if any.
+	previousUser?: number;
 	model: NonNullable<ExtensionContext["model"]>;
 	ctx: ExtensionContext;
 	maxItemTokens: number;
@@ -252,6 +254,9 @@ export async function compactFittingPrefix(plan: Plan) {
 		// and summaries as user items too, and those must not displace it.
 		let newestUser = -1;
 		for (const [index, message] of starts) if (index < end && isPiUserMessage(message) && index > newestUser) newestUser = index;
+		// With none written since a previous checkpoint, the turn being continued is still the one that
+		// checkpoint kept, so a later checkpoint in the same turn keeps it by the same rule.
+		if (newestUser < 0 && plan.previousUser !== undefined && plan.previousUser < end) newestUser = plan.previousUser;
 		retained = buildRetainedMessages(prefix, undefined, plan.maxItemTokens, newestUser);
 		if (split && replayFrame + estimateInput([...retained, ...tail]) >= limit) throw boundary();
 		try {

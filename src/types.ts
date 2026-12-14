@@ -60,8 +60,11 @@ export type ExtensionConfig = {
 	 */
 	compactionVersion: CompactionVersion;
 	/**
-	 * Streaming compaction protocol only: a user/developer/system message estimated above this many tokens is not kept
-	 * beside the compaction blob. Default 32768, so a host's long first prompt envelope is kept.
+	 * Streaming compaction protocol only: an older user/developer/system message estimated above this many tokens is
+	 * not kept beside the compaction blob. Default 32768, so a host's long first prompt envelope is kept. The newest
+	 * user message a person wrote (by provenance, or on a re-compaction the previous checkpoint's last user item) is
+	 * not subject to this cap: it stays whole while it fits the 65,536-token retained budget and is cut, on character
+	 * boundaries, only beyond that budget.
 	 */
 	retainedMessageMaxItemTokens: number;
 	notifyOnLoad: boolean;
