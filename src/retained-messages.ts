@@ -7,11 +7,25 @@
  * budget logic from codex-rs `compact_remote_v2.rs`.
  */
 
+/** Pi's compaction summary frame, as Pi shows its own summary to the model (core/messages COMPACTION_SUMMARY_PREFIX). */
+export const PI_COMPACTION_SUMMARY_PREFIX = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
+
+/** Whether an input item is a Pi compaction summary as Pi sends it (a user item in Pi's summary frame). */
+export function isCheckpointSummaryItem(item: unknown): boolean {
+	if (!isRecord(item) || item.role !== "user") return false;
+	const { content } = item;
+	const first = typeof content === "string" ? content : Array.isArray(content) && isRecord(content[0]) ? content[0].text : undefined;
+	return typeof first === "string" && first.startsWith(PI_COMPACTION_SUMMARY_PREFIX);
+}
+
 /** Token budget for retained messages (matches codex-rs RETAINED_MESSAGE_TOKEN_BUDGET). */
 export const RETAINED_MESSAGE_TOKEN_BUDGET = 65_536;
 
 /**
- * Default per-item cap: messages larger than this are excluded even if they are of a retained role.
+ * Default per-item cap for older retained messages: one larger than this is excluded even if it is of a retained
+ * role. The newest user message a person wrote (chosen by provenance, or on a re-compaction with none written
+ * since, the previous checkpoint's last user item) is exempt: it stays whole while it fits
+ * RETAINED_MESSAGE_TOKEN_BUDGET and is cut, on character boundaries, only beyond it.
  * codex-rs uses 10_000; hosts that wrap the first prompt in a large envelope (Paperclip's is ~11k
  * estimated tokens) would lose their first message, so the default is higher and configurable
  * (`retainedMessageMaxItemTokens`).
@@ -20,6 +34,9 @@ export const MAX_SINGLE_ITEM_TOKENS = 32_768;
 
 /** Rough chars-per-token ratio for budget estimation. */
 const CHARS_PER_TOKEN = 4;
+
+/** The fixed size an inline image counts as (fitting-prefix.ts inputChars). */
+const INLINE_IMAGE_CHARS = 4800;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return !!value && typeof value === "object" && !Array.isArray(value);
@@ -32,7 +49,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  */
 export function estimateItemTokens(item: unknown): number {
 	try {
-		const length = JSON.stringify(item).length;
+		// An inline image is counted at a fixed size, as the compaction request sizing does (fitting-prefix.ts
+		// inputChars), never by its base64 length: a large image must not crowd out the message it belongs to.
+		const length = JSON.stringify(item, (key, value) =>
+			key === "image_url" && typeof value === "string" && value.startsWith("data:") ? " ".repeat(INLINE_IMAGE_CHARS) : value,
+		).length;
 		return Math.ceil(length / CHARS_PER_TOKEN);
 	} catch {
 		return 0;
@@ -63,6 +84,9 @@ export function isRetainedItem(item: unknown): boolean {
 	return false;
 }
 
+const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
+const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff;
+
 /** Marks where the middle of an oversized newest user message was cut. */
 export function retainedCutMarker(cutChars: number): string {
 	return `\n\n[... ${cutChars} characters cut here so this message fits beside the compaction ...]\n\n`;
@@ -92,8 +116,11 @@ function truncateUserMessage(item: Record<string, unknown>, maxTokens: number): 
 			const text = originals[index]!;
 			const keep = Math.floor(text.length * ratio);
 			if (keep >= text.length) return part.set(text);
-			const head = Math.ceil(keep / 2), tail = Math.floor(keep / 2);
-			part.set(text.slice(0, head) + retainedCutMarker(text.length - head - tail) + text.slice(text.length - tail));
+			let head = Math.ceil(keep / 2), from = text.length - Math.floor(keep / 2);
+			// Never split both halves of a surrogate: a lone half is not valid text.
+			if (head > 0 && isHighSurrogate(text.charCodeAt(head - 1))) head--;
+			if (from < text.length && isLowSurrogate(text.charCodeAt(from))) from++;
+			part.set(text.slice(0, head) + retainedCutMarker(from - head) + text.slice(from));
 		});
 		const tokens = estimateItemTokens(copy);
 		if (tokens <= maxTokens) break;
@@ -107,30 +134,47 @@ function truncateUserMessage(item: Record<string, unknown>, maxTokens: number): 
  * messages that fit within the token budget. Items are selected newest-first
  * (reverse order) and returned in their original chronological order.
  *
- * The newest user message is always kept: when it is larger than `maxItemTokens` it is cut to that size,
- * start and end kept around a marked cut, never skipped. Otherwise the model would see, after the checkpoint,
- * an older instruction as the latest one and answer it (tracker #25624 take 3; current codex-rs likewise
- * truncates rather than drops the newest retained message, compact_remote_v2.rs). Other oversized individual
- * items (> maxItemTokens) are skipped.
+ * The newest user message a person wrote (not a custom message, bash execution or summary that Pi serializes
+ * as a user item; the caller names it by provenance, or on a re-compaction with no message written since, as the
+ * previous checkpoint's last user item) is always kept, never skipped. It stays whole while it fits
+ * `budget`, even when it is larger than `maxItemTokens`: Pi re-sends a kept user message unchanged. Only beyond
+ * the budget is it cut, start and end kept around a marked cut on character boundaries. Otherwise the model
+ * would see, after the checkpoint, an older instruction as the latest one and answer it (current codex-rs
+ * likewise keeps rather than drops the newest retained message, truncating only against its budget,
+ * compact_remote_v2.rs). Other oversized individual items (> maxItemTokens) are skipped.
  */
 export function buildRetainedMessages(
 	input: readonly unknown[],
 	budget: number = RETAINED_MESSAGE_TOKEN_BUDGET,
 	maxItemTokens: number = MAX_SINGLE_ITEM_TOKENS,
+	/** Index of the newest message a person wrote; by default the last user item. -1: none to keep. */
+	newestUserIndex?: number,
+	/** Filled with the input index of each returned item, in order. */
+	selectedIndices?: number[],
+	/** A new text summary replaces any earlier one: never retain a Pi summary item (the newest user item aside). */
+	dropSummaries = false,
 ): unknown[] {
-	let newestUser = -1;
-	for (let i = 0; i < input.length; i++) if (isRecord(input[i]) && (input[i] as Record<string, unknown>).role === "user") newestUser = i;
+	let newestUser = newestUserIndex ?? -1;
+	if (newestUserIndex === undefined) {
+		for (let i = 0; i < input.length; i++) if (isRecord(input[i]) && (input[i] as Record<string, unknown>).role === "user") newestUser = i;
+	}
 	// Filter to retained roles first.
 	const retained: Array<{ index: number; item: unknown; tokens: number }> = [];
 	for (let i = 0; i < input.length; i++) {
 		let item = input[i];
 		if (!isRetainedItem(item)) continue;
+		// A previous checkpoint's text summary is carried by the new checkpoint's summary, not retained again.
+		if (dropSummaries && i !== newestUser && isCheckpointSummaryItem(item)) continue;
 
 		let tokens = estimateItemTokens(item);
-		if (i === newestUser && tokens > Math.min(maxItemTokens, budget)) {
-			item = truncateUserMessage(item as Record<string, unknown>, Math.min(maxItemTokens, budget));
-			tokens = estimateItemTokens(item);
-			if (tokens > budget) continue; // A budget too small for even its frame keeps nothing.
+		// The per-item cap only keeps one large older message from crowding out the rest; the newest user
+		// message stays whole while it fits the budget, and is cut only beyond it.
+		if (i === newestUser) {
+			if (tokens > budget) {
+				item = truncateUserMessage(item as Record<string, unknown>, budget);
+				tokens = estimateItemTokens(item);
+				if (tokens > budget) continue; // A budget too small for even its frame keeps nothing.
+			}
 		} else if (tokens > maxItemTokens) continue;
 
 		retained.push({ index: i, item, tokens });
@@ -151,5 +195,6 @@ export function buildRetainedMessages(
 
 	// Return in original chronological order.
 	selected.sort((left, right) => left.index - right.index);
+	selectedIndices?.push(...selected.map((entry) => entry.index));
 	return selected.map((entry) => structuredClone(entry.item));
 }

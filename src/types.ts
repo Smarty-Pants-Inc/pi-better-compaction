@@ -60,8 +60,11 @@ export type ExtensionConfig = {
 	 */
 	compactionVersion: CompactionVersion;
 	/**
-	 * Streaming compaction protocol only: a user/developer/system message estimated above this many tokens is not kept
-	 * beside the compaction blob. Default 32768, so a host's long first prompt envelope is kept.
+	 * Streaming compaction protocol only: an older user/developer/system message estimated above this many tokens is
+	 * not kept beside the compaction blob. Default 32768, so a host's long first prompt envelope is kept. The newest
+	 * user message a person wrote (by provenance, or on a re-compaction the previous checkpoint's last user item) is
+	 * not subject to this cap: it stays whole while it fits the 65,536-token retained budget and is cut, on character
+	 * boundaries, only beyond that budget.
 	 */
 	retainedMessageMaxItemTokens: number;
 	notifyOnLoad: boolean;
@@ -142,6 +145,17 @@ export type NativeCompactionDetails = NativeCompactionIdentity & {
 	keepResponse?: boolean;
 	/** Only native spills: source tool identity and position of its reference in compactedWindow. */
 	spills?: { toolCallId: string; timestamp: number; index: number }[];
+	/** Position in compactedWindow of the newest message the person wrote, carried to the next compaction. */
+	newestUserIndex?: number;
+	/**
+	 * Responses V2 only: whether Pi's own text summary of the compacted range sits in compactedWindow, just
+	 * before the opaque item (the provider's item need not carry every fact). Content-free: its size, its
+	 * position, or why there is none.
+	 */
+	textSummary?: boolean;
+	textSummaryChars?: number;
+	textSummaryIndex?: number;
+	textSummaryReason?: string;
 	strategy: CompactionStrategy;
 	compactedWindow: unknown[];
 	compactResponseId?: string;
@@ -278,6 +292,11 @@ export function isNativeCompactionDetails(value: unknown): value is NativeCompac
 			isRecord(spill) && isNonEmptyString(spill.toolCallId) && isFiniteNonNegativeNumber(spill.timestamp) &&
 			Number.isSafeInteger(spill.index)))) &&
 		Array.isArray(value.compactedWindow) &&
+		(value.newestUserIndex === undefined || (Number.isSafeInteger(value.newestUserIndex) &&
+			(value.newestUserIndex as number) >= 0 && (value.newestUserIndex as number) < value.compactedWindow.length)) &&
+		(value.textSummary === undefined || typeof value.textSummary === "boolean") &&
+		(value.textSummaryIndex === undefined || (Number.isSafeInteger(value.textSummaryIndex) &&
+			(value.textSummaryIndex as number) >= 0 && (value.textSummaryIndex as number) < value.compactedWindow.length)) &&
 		value.compactedWindow.every(isCompactedWindowItem) &&
 		isNonEmptyString(value.createdAt) &&
 		(value.compactResponseId === undefined || isNonEmptyString(value.compactResponseId)) &&
