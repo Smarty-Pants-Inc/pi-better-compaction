@@ -19,7 +19,7 @@ type CachedRequestContext = {
 	model: string;
 	sessionId?: string;
 	extras: CompactionRequestExtras;
-	/** Not sent: how Pi represents grammar-tool calls in this session's requests (smarty-dev#25624). */
+	/** Not sent: how Pi represents grammar-tool calls in this session's requests. */
 	grammarTools: GrammarTools;
 };
 
