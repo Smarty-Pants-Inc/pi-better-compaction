@@ -11,7 +11,7 @@ import type {
 	TurnEndEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { convertToLlm, serializeConversation, SettingsManager } from "@earendil-works/pi-coding-agent";
-import type { Message, OpenAIResponsesCompat } from "@earendil-works/pi-ai";
+import type { Api, Message, Model, OpenAIResponsesCompat } from "@earendil-works/pi-ai";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import {
 	ANTHROPIC_BLOCK_REJECTED_ENTRY,
@@ -60,7 +60,7 @@ import {
 } from "./compaction-affinity";
 import { writeDebugArtifact } from "./debug";
 import { findLatestCompactionEntry, resolveLatestNativeCompactionEntry } from "./details-store";
-import { runNativeFallbackCompaction } from "./native-fallback";
+import { parseModelSpec, runNativeFallbackCompaction } from "./native-fallback";
 import {
 	alignPrunedInput,
 	extractFreshAuthoritativePreamble,
@@ -356,6 +356,8 @@ async function runResponsesV1Compact(
 	runtime: NativeCompactionRuntime,
 	dependencies: ExtensionRuntimeDependencies,
 	branchEntries: readonly SessionEntry[] = ctx.sessionManager.getBranch(),
+	// The gate sent this branch native: the V1 request has no fitting prefix or spill, so it must fit whole.
+	fitWhole = false,
 ): Promise<ResponsesCompactOutcome> {
 	const instructions = buildCompactionInstructions(ctx.getSystemPrompt(), event.customInstructions);
 	const latestNativeCompaction = resolveReplayableNativeCompaction(branchEntries, {
@@ -431,6 +433,16 @@ async function runResponsesV1Compact(
 	const extras = getCompactionRequestExtras(runtime.model, getSessionId(ctx));
 	if (extras) {
 		request = { ...request, ...extras };
+	}
+
+	if (fitWhole) {
+		const limit = routeInputLimit(ctx, runtime, event.preparation.settings?.reserveTokens);
+		const { input, ...frame } = request;
+		const size = input.reduce((sum, item) => sum + estimateInput(item), 0) + requestFrame(frame);
+		if (size >= limit) {
+			writeDebugArtifact("compaction-event", { event: "session_before_compact.v1-input-over-limit", size, inputLimit: limit }, config, ctx);
+			return { outcome: "failed" };
+		}
 	}
 
 	const compactResult = await dependencies.executeNativeCompaction({
@@ -1129,16 +1141,33 @@ function usesPiSummary(api: string | undefined, branch: readonly SessionEntry[] 
 
 // Pi's standalone summary request: the serialized conversation plus at most this much prompt.
 const PI_SUMMARY_PROMPT_CHARS = 3_000;
-// Pi's own estimate for a summary request (pi-ai utils/estimate.js and api/simple-options.js): the locked
-// Pi uses four characters per token and a 4,096 margin, later Pi 3.5 and up to 15% of the window. Use the
-// stricter of each, so no supported Pi can starve the summary's output where this gate allows it.
-const PI_CHARS_PER_TOKEN = 3.5;
-const piContextSafetyTokens = (contextWindow: number) => Math.max(4_096, Math.ceil(0.15 * contextWindow));
+// A conservative token estimate for a summary request. Prose runs near four characters per token,
+// but dense code and punctuation can come close to two; 2.5 keeps such a history from passing as
+// roomy. The margin is the larger of Pi's fixed 4,096 and 15% of the window.
+const SUMMARY_CHARS_PER_TOKEN = 2.5;
+const summaryMarginTokens = (contextWindow: number) => Math.max(4_096, Math.ceil(0.15 * contextWindow));
 
 // The gate decides between Pi's summary and native compaction only where native compaction is configured.
 function gatesPiSummary(ctx: ExtensionContext, config: ExtensionConfig): boolean {
 	const api = ctx.model?.api;
 	return config.enabled && !!api && config.responsesCompactApis.includes(api) && usesPiSummary(api, ctx.sessionManager.getBranch(), config);
+}
+
+/**
+ * The model that writes the text summary: a usable configured `compactionModel` other than the
+ * current model, else the current model (Pi's own summary).
+ */
+function configuredSummaryModel(ctx: ExtensionContext, config: ExtensionConfig): Model<Api> | undefined {
+	const spec = config.compactionModel?.trim();
+	const parsed = spec ? parseModelSpec(spec) : undefined;
+	if (!parsed) return undefined;
+	try {
+		const model = ctx.modelRegistry.find(parsed.provider, parsed.modelId);
+		if (!model || (ctx.model && model.provider === ctx.model.provider && model.id === ctx.model.id)) return undefined;
+		return model;
+	} catch {
+		return undefined;
+	}
 }
 
 /**
@@ -1162,63 +1191,63 @@ function keptMessages(ctx: ExtensionContext, firstKeptEntryId: string): AgentMes
 	return first < 0 ? [] : branch.slice(first).flatMap(entry => entry.type === "message" ? [entry.message] : []);
 }
 
-// Pi's summary is used only when it is safe; otherwise the branch compacts natively, as before.
-function piSummaryIsSafe(event: SessionBeforeCompactEvent, ctx: ExtensionContext): boolean {
-	const model = ctx.model;
-	if (!model) return false;
-	const { messagesToSummarize, turnPrefixMessages, isSplitTurn, previousSummary, settings, firstKeptEntryId } = event.preparation;
-	try {
-		// Pi caps each summary request's output at the window left after its input estimate and a margin.
-		// Prose near the threshold can leave almost nothing. A split turn is two requests, each sized on its
-		// own: the history (with the previous summary) asks for 0.8 x reserve, the turn prefix for 0.5 x.
-		// The custom focus is counted on both: Pi 0.87 sends it with the history only, later Pi with both.
-		if (model.contextWindow > 0) {
-			const reserve = settings?.reserveTokens ?? 0;
-			const prompt = PI_SUMMARY_PROMPT_CHARS + (event.customInstructions?.length ?? 0);
-			const conversation = (messages: AgentMessage[]) => serializeConversation(convertToLlm(messages)).length;
-			const split = isSplitTurn && turnPrefixMessages.length > 0;
-			const requests: Array<{ chars: number; output: number }> = [];
-			if (!split || messagesToSummarize.length > 0) {
-				requests.push({ chars: conversation(messagesToSummarize) + (previousSummary?.length ?? 0) + prompt, output: 0.8 * reserve });
-			}
-			if (split) requests.push({ chars: conversation(turnPrefixMessages) + prompt, output: 0.5 * reserve });
-			for (const request of requests) {
-				const room = model.contextWindow - Math.ceil(request.chars / PI_CHARS_PER_TOKEN) - piContextSafetyTokens(model.contextWindow);
-				// A summary needs real output room, not the whole requested allowance: at least 16,384 tokens,
-				// and the request's own allowance up to 32,768.
-				if (room < Math.max(16_384, Math.min(request.output, 32_768))) return false;
-			}
-		}
-		// Pi keeps recent messages whole. The native path spills a kept result that alone cannot fit.
-		const kept = keptMessages(ctx, firstKeptEntryId);
-		if (!kept.length) return true;
-		const limit = routeInputLimit(ctx, { currentModel: model }, settings?.reserveTokens);
-		// The native request's own frame: instructions plus this session's cached request fields (tool schemas included).
-		const frame = requestFrame({
-			model: model.id, instructions: buildCompactionInstructions(ctx.getSystemPrompt(), event.customInstructions),
-			...getCompactionRequestExtras(model.id, getSessionId(ctx)),
-		});
-		return serializeMessagesToResponsesInput(model, kept).every(item => estimateInput(item) + frame < limit);
-	} catch {
-		return false;
+/**
+ * (S1) Every summary request Pi sends leaves its summary real output room on the model that writes it.
+ * Pi sends the history (with the previous summary) asking for 0.8 x reserve, and on a split turn also
+ * the turn prefix asking for 0.5 x reserve; each is sized on its own. The custom focus is counted on
+ * both (Pi 0.87 sends it with the history only, later Pi with both).
+ */
+function summaryHasRoom(event: SessionBeforeCompactEvent, summarizer: Model<Api>): boolean {
+	if (!(summarizer.contextWindow > 0)) return true;
+	const { messagesToSummarize, turnPrefixMessages, isSplitTurn, previousSummary, settings } = event.preparation;
+	const reserve = settings?.reserveTokens ?? 0;
+	const prompt = PI_SUMMARY_PROMPT_CHARS + (event.customInstructions?.length ?? 0);
+	const conversation = (messages: AgentMessage[]) => serializeConversation(convertToLlm(messages)).length;
+	const split = isSplitTurn && turnPrefixMessages.length > 0;
+	const requests: Array<{ chars: number; allowance: number }> = [];
+	if (!split || messagesToSummarize.length > 0) {
+		requests.push({ chars: conversation(messagesToSummarize) + (previousSummary?.length ?? 0) + prompt, allowance: 0.8 * reserve });
 	}
+	if (split) requests.push({ chars: conversation(turnPrefixMessages) + prompt, allowance: 0.5 * reserve });
+	return requests.every(request => {
+		const room = summarizer.contextWindow - Math.ceil(request.chars / SUMMARY_CHARS_PER_TOKEN) - summaryMarginTokens(summarizer.contextWindow);
+		// Real output room, not the whole allowance: at least 16,384 tokens, and the allowance up to 32,768.
+		return room >= Math.max(16_384, Math.min(request.allowance, 32_768));
+	});
 }
 
 /**
- * Pi carries the previous checkpoint's file lists into the next one, except from a checkpoint a hook
- * returned (`fromHook`). This extension returns Pi's own summary, whose details are Pi's own file
- * lists; add them to Pi's preparation as Pi adds its own, so the next checkpoint still lists them,
- * whichever path then writes it. A native checkpoint carries no file lists.
+ * The native request's frame on this route: the compaction instructions plus this session's cached
+ * request fields (tool schemas included), as the native request is sized.
  */
-function carryHookFileLists(event: SessionBeforeCompactEvent, branch: readonly SessionEntry[]): void {
-	const fileOps = (event.preparation as { fileOps?: { read?: unknown; edited?: unknown } }).fileOps;
-	if (!(fileOps?.read instanceof Set) || !(fileOps.edited instanceof Set)) return;
-	const latest = findLatestCompactionEntry(branch);
-	if (!latest?.fromHook || !latest.details || isNativeCompactionDetails(latest.details)) return;
-	const { readFiles, modifiedFiles } = latest.details as { readFiles?: unknown; modifiedFiles?: unknown };
-	const paths = (value: unknown) => Array.isArray(value) ? value.filter((path): path is string => typeof path === "string") : [];
-	for (const path of paths(readFiles)) fileOps.read.add(path);
-	for (const path of paths(modifiedFiles)) fileOps.edited.add(path);
+function nativeFrame(event: SessionBeforeCompactEvent, ctx: ExtensionContext, model: Model<Api>): number {
+	return requestFrame({
+		model: model.id, instructions: buildCompactionInstructions(ctx.getSystemPrompt(), event.customInstructions),
+		...getCompactionRequestExtras(model.id, getSessionId(ctx)),
+	});
+}
+
+/**
+ * (S3) Pi keeps the recent messages whole after its summary. They must fit together, with the native
+ * request's frame, under the route's native input limit; the native path spills what does not.
+ */
+function keptTailFits(event: SessionBeforeCompactEvent, ctx: ExtensionContext, model: Model<Api>): boolean {
+	const kept = keptMessages(ctx, event.preparation.firstKeptEntryId);
+	if (!kept.length) return true;
+	const limit = routeInputLimit(ctx, { currentModel: model }, event.preparation.settings?.reserveTokens);
+	const items = serializeMessagesToResponsesInput(model, kept).reduce((sum, item) => sum + estimateInput(item), 0);
+	return items + nativeFrame(event, ctx, model) < limit;
+}
+
+// Pi's summary is safe on this summarizer when it has output room and the kept tail fits; otherwise native.
+function piSummaryIsSafe(event: SessionBeforeCompactEvent, ctx: ExtensionContext, summarizer: Model<Api>): boolean {
+	const model = ctx.model;
+	if (!model) return false;
+	try {
+		return summaryHasRoom(event, summarizer) && keptTailFits(event, ctx, model);
+	} catch {
+		return false;
+	}
 }
 
 // Own only the managed V2 Responses path. Decide synchronously, before auth or
@@ -1275,7 +1304,12 @@ async function handleSessionBeforeCompact(
 	state: RuntimeState,
 	config: ExtensionConfig,
 	claimed: boolean,
-	nativeOnly = false,
+	/**
+	 * The gate's ruling. nativeOnly: Pi's summary is not safe, so only a native checkpoint may stand, and a V1
+	 * request must fit whole. piDefault false: Pi's summary on the current model is not safe either, so a
+	 * failed configured model does not announce Pi's default.
+	 */
+	gate: { nativeOnly?: boolean; piDefault?: boolean } = {},
 ) {
 	if (!config.enabled) return undefined;
 
@@ -1342,7 +1376,7 @@ async function handleSessionBeforeCompact(
 		if (config.compactionVersion === "v2") {
 			responsesOutcome = await runResponsesV2Compact(event, ctx, config, resolution.runtime, dependencies);
 		} else {
-			responsesOutcome = await runResponsesV1Compact(event, ctx, config, resolution.runtime, dependencies);
+			responsesOutcome = await runResponsesV1Compact(event, ctx, config, resolution.runtime, dependencies, undefined, gate.nativeOnly);
 		}
 
 		if (responsesOutcome.outcome === "success") {
@@ -1379,7 +1413,7 @@ async function handleSessionBeforeCompact(
 	if (claimed || (event.reason === "overflow" && event.willRetry && config.compactionVersion === "v2" &&
 		ctx.model && isSupportedApi(ctx.model.api) && config.responsesCompactApis.includes(ctx.model.api))) throw new InputBoundary();
 	// The gate ruled out a text summary for this branch: no configured-model summary stands in either.
-	if (nativeOnly) return undefined;
+	if (gate.nativeOnly) return undefined;
 
 	// Branch 2: run pi's native compaction method with the configured model. After a
 	// failed native attempt, the current model writes it when no other model is
@@ -1439,7 +1473,7 @@ async function handleSessionBeforeCompact(
 	);
 
 	// Intentional pi-default paths: no configured model, or it matches the current one.
-	if (fallback.reason !== "no-model-configured" && fallback.reason !== "same-as-current-model") {
+	if (gate.piDefault !== false && fallback.reason !== "no-model-configured" && fallback.reason !== "same-as-current-model") {
 		// The reason code only: errorMessage can carry provider text (debug artifact above).
 		notifyWarning(
 			ctx,
@@ -2144,36 +2178,42 @@ export function registerExtensionRuntime(
 		const claimed = claims.get(event.signal);
 		claims.delete(event.signal);
 		// Set once the gate rules Pi's summary out: then only a native checkpoint may replace the
-		// conversation, and anything else cancels. Pi runs its own unchecked summary for any other result.
+		// conversation, and anything else cancels. The ruling is set before any diagnostic is written;
+		// writeDebugArtifact drops a failed write, so a diagnostic never changes it.
 		let nativeOnly = false;
+		// Set when Pi's own summary on the current model is not safe: then a failure here never returns to Pi.
+		let piDefaultUnsafe = false;
 		let config: ExtensionConfig | undefined;
+		const note = (data: Record<string, unknown>) => {
+			if (config) writeDebugArtifact("compaction-event", data, config, ctx);
+		};
 		const cancelUnsafe = (reason: string) => {
-			if (config) writeDebugArtifact("compaction-event", { event: "session_before_compact.native-required-cancel", reason }, config, ctx);
-			notifyWarning(ctx, "compaction cancelled: native compaction did not complete and Pi's summary is not safe for this branch. The history is unchanged.");
+			note({ event: "session_before_compact.native-required-cancel", reason });
+			try {
+				notifyWarning(ctx, "compaction cancelled: native compaction did not complete and Pi's summary is not safe for this branch. The history is unchanged.");
+			} catch { /* The cancel stands without the notice. */ }
 			return { cancel: true };
 		};
 		try {
-			carryHookFileLists(event, event.branchEntries ?? ctx.sessionManager.getBranch());
 			config = claimed ?? dependencies.loadExtensionConfig().config;
 			if (gatesPiSummary(ctx, config)) {
-				if (!piSummaryIsSafe(event, ctx)) {
-					writeDebugArtifact("compaction-event", { event: "session_before_compact.pi-summary-unsafe" }, config, ctx);
+				// The model that writes the summary: the configured compactionModel, else the current model.
+				const configured = configuredSummaryModel(ctx, config);
+				const currentSafe = !!ctx.model && piSummaryIsSafe(event, ctx, ctx.model);
+				const safe = configured ? piSummaryIsSafe(event, ctx, configured) : currentSafe;
+				piDefaultUnsafe = !currentSafe;
+				if (!safe) {
 					nativeOnly = true;
+					note({ event: "session_before_compact.pi-summary-unsafe", summarizer: configured ? `${configured.provider}/${configured.id}` : "current" });
 				} else {
-					// No native request: compact as if this API were not configured (compactionModel, else Pi's summary).
-					const summary = await handleSessionBeforeCompact(event, ctx, dependencies, state, { ...config, responsesCompactApis: [] }, !!claimed);
-					if (summary) return summary;
-					// Pi's summary, generated here with Pi's compact() so that an empty, refused or unchecked reply never
-					// replaces the conversation. Pi appends nothing it did not check after this hook returns.
-					const own = await dependencies.runNativeFallbackCompaction({
-						ctx, event, config, piSummary: { thinkingLevel: state.getThinkingLevel?.() },
-					});
-					if (own.ok) return { compaction: own.result };
-					if (own.reason === "aborted" || event.signal.aborted) return { cancel: true };
-					writeDebugArtifact("compaction-event", {
-						event: "session_before_compact.pi-summary-rejected", reason: own.reason, errorMessage: own.errorMessage,
-					}, config, ctx);
+					// No native request: compact as if this API were not configured (compactionModel, else Pi's own
+					// summary, which Pi writes itself when this hook returns nothing).
+					const summary = await handleSessionBeforeCompact(event, ctx, dependencies, state, { ...config, responsesCompactApis: [] }, !!claimed,
+						{ piDefault: currentSafe });
+					if (summary || currentSafe) return summary;
+					// The configured model did not write it, and Pi's summary on the current model is not safe.
 					nativeOnly = true;
+					note({ event: "session_before_compact.pi-summary-unsafe", summarizer: "current" });
 				}
 			}
 			const nativeOrCancel = <T extends SessionBeforeCompactResult | undefined>(result: T) =>
@@ -2182,13 +2222,13 @@ export function registerExtensionRuntime(
 				if (event.signal.aborted) return { cancel: true };
 				return nativeOrCancel(await runOwnedAttempt(event, ctx, dependencies, state, config));
 			}
-			const result = await handleSessionBeforeCompact(event, ctx, dependencies, state, config, !!claimed, nativeOnly);
+			const result = await handleSessionBeforeCompact(event, ctx, dependencies, state, config, !!claimed, { nativeOnly });
 			if (claimed && !result?.compaction && !event.signal.aborted) throw new InputBoundary();
 			return nativeOrCancel(result);
 		} catch (error) {
 			if (!claimed && !(error instanceof InputBoundary) && event.reason !== "overflow") {
 				// Pi treats a throwing handler as no result and would summarize in its place.
-				if (nativeOnly) return cancelUnsafe("native-error");
+				if (nativeOnly || piDefaultUnsafe) return cancelUnsafe("native-error");
 				throw error;
 			}
 			refuseInput(ctx, error);
