@@ -146,7 +146,99 @@ export type SerializeResponsesMessagesOptions = {
 	 * custom_tool_call / custom_tool_call_output, not function calls.
 	 */
 	grammarTools?: GrammarTools;
+	/**
+	 * Show aborted replies as the Paperclip Pi driver's stopped-reply context hook does:
+	 * a session whose live requests carry them must be rebuilt the same way everywhere.
+	 */
+	stoppedReplies?: boolean;
+	/**
+	 * Pi numbers an unsigned assistant reply by its position in the whole projected history (msg_pi_N). A slice
+	 * serialized on its own starts at this message index, and reports the index it ends at, so its ids match.
+	 */
+	startMessageIndex?: number;
+	messageIndexOut?: { value: number };
 };
+
+/**
+ * The Paperclip Pi driver's stopped-reply projection (paperclip-integration
+ * packages/paperclip-pi-driver/src/drivers/pi/environment.ts, STOPPED_REPLY_EXTENSION). Pi's context hook
+ * shows each aborted reply to the model as its shown text plus "Stopped." (or "Stopped." alone) and drops
+ * the driver's stopped-reply notes. These constants and projectStoppedReplies are the single definition here;
+ * the driver's own test checks its hook against them.
+ */
+export const STOPPED_REPLY_TEXT = "Stopped.";
+export const STOPPED_REPLY_SEPARATOR = "\n\n";
+export const STOPPED_REPLY_NOTE = "paperclip-stopped-reply";
+
+function isAbortedReply(message: AgentMessage): message is AssistantMessage {
+	return message.role === "assistant" && (message as AssistantMessage).stopReason === "aborted";
+}
+
+function isStoppedReplyNote(message: AgentMessage): boolean {
+	return (message as { role?: string }).role === "custom" &&
+		(message as { customType?: string }).customType === STOPPED_REPLY_NOTE;
+}
+
+/** True when `messages` hold something the stopped-reply projection changes. */
+export function hasStoppedReplies(messages: readonly AgentMessage[]): boolean {
+	return messages.some((message) => isAbortedReply(message) || isStoppedReplyNote(message));
+}
+
+/**
+ * The Paperclip Pi driver announces its own stopped-reply projection on Pi's extension event bus
+ * When it has, pbc applies that exact function, so the two cannot drift, and a session
+ * is known to show stopped replies before any request (an immediate or cold /compact after a Stop).
+ */
+export const STOPPED_REPLY_PROJECTION_EVENT = "paperclip:stopped-reply-projection:v1";
+type StoppedReplyProjection = (messages: AgentMessage[]) => AgentMessage[];
+let driverProjection: StoppedReplyProjection | undefined;
+
+/** Accept the driver's announcement; anything but `{ project: function }` is ignored. */
+export function acceptStoppedReplyProjection(offer: unknown): void {
+	if (isPlainRecord(offer) && typeof offer.project === "function") driverProjection = offer.project as StoppedReplyProjection;
+}
+
+/** Whether the driver has announced its stopped-reply projection in this process. */
+export function driverShowsStoppedReplies(): boolean {
+	return driverProjection !== undefined;
+}
+
+/** Forget the announcement when a session ends; the driver announces again at the next session start. */
+export function clearStoppedReplyProjection(): void {
+	driverProjection = undefined;
+}
+
+/**
+ * The stopped-reply projection, on copies: the session's own messages stay unchanged. Uses the driver's
+ * announced function when there is one (it edits the aborted messages it is given, so it gets copies), and
+ * this module's equivalent otherwise.
+ */
+export function projectStoppedReplies(messages: readonly AgentMessage[]): AgentMessage[] {
+	if (driverProjection) {
+		try {
+			const copies = messages.map((message) => (isAbortedReply(message) ? { ...message } : message));
+			const projected = driverProjection(copies);
+			if (Array.isArray(projected)) return projected;
+		} catch { /* A faulty driver function falls back to the equivalent below. */ }
+	}
+	return messages.filter((message) => !isStoppedReplyNote(message)).map((message) => {
+		if (!isAbortedReply(message)) return message;
+		const shown = (message.content ?? []).flatMap((block) => (block.type === "text" ? [block.text] : [])).join("").trim();
+		const { errorMessage: _errorMessage, ...rest } = message;
+		const text = shown ? `${shown}${STOPPED_REPLY_SEPARATOR}${STOPPED_REPLY_TEXT}` : STOPPED_REPLY_TEXT;
+		return { ...rest, content: [{ type: "text", text }], stopReason: "stop" } as AssistantMessage;
+	});
+}
+
+/** Whether a live request shows a stopped reply: an assistant message whose text the projection made. */
+export function payloadShowsStoppedReplies(payload: { input?: unknown }): boolean {
+	if (!Array.isArray(payload.input)) return false;
+	return payload.input.some((item) => {
+		if (!isPlainRecord(item) || item.role !== "assistant" || !Array.isArray(item.content)) return false;
+		const text = item.content.map((part: unknown) => (isPlainRecord(part) && typeof part.text === "string" ? part.text : "")).join("");
+		return text === STOPPED_REPLY_TEXT || text.endsWith(`${STOPPED_REPLY_SEPARATOR}${STOPPED_REPLY_TEXT}`);
+	});
+}
 
 /**
  * What a request shows about Pi's grammar (custom) tools: their names, and the input Pi sent for each
@@ -219,12 +311,14 @@ export function serializeMessagesToCompactRequest<TApi extends Api>(args: {
 	instructions: string;
 	messageStarts?: Map<number, Message>;
 	grammarTools?: GrammarTools;
+	stoppedReplies?: boolean;
 }): NativeCompactionRequestBody {
 	return {
 		model: args.model.id,
 		input: serializeMessagesToResponsesInput(args.model, args.messages, {
 			messageStarts: args.messageStarts,
 			grammarTools: args.grammarTools,
+			stoppedReplies: args.stoppedReplies,
 		}),
 		instructions: sanitizeSurrogates(args.instructions),
 	};
@@ -244,7 +338,7 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 	messages: AgentMessage[],
 	options: SerializeResponsesMessagesOptions = {},
 ): ResponsesInputItem[] {
-	const llmMessages = convertToLlm(messages);
+	const llmMessages = convertToLlm(options.stoppedReplies ? projectStoppedReplies(messages) : messages);
 	const transformedMessages = transformMessagesForResponses(llmMessages, !!options.messageStarts);
 	const input: ResponsesInputItem[] = [];
 
@@ -255,7 +349,7 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 		});
 	}
 
-	let messageIndex = 0;
+	let messageIndex = options.startMessageIndex ?? 0;
 	// A result takes its call's item type, so a call that could not be written as a custom call (no input
 	// to replay) is never paired with a custom output; a result whose call is outside this slice goes by name.
 	const callTypes = new Map<string, string>();
@@ -303,6 +397,7 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 	}
 
 	options.messageStarts?.delete(input.length); // A skipped final message emitted no items.
+	if (options.messageIndexOut) options.messageIndexOut.value = messageIndex;
 	return input;
 }
 

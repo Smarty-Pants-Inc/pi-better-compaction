@@ -180,10 +180,10 @@ function launch(options: {
 }) {
 	process.env.PI_CODING_AGENT_DIR = launchDir(options.mask ?? "managed", "expected" in options ? options.expected : options.binding);
 	clearAnthropicTools(); // a new process has no live request yet
-	const handlers = new Map<string, Handler>();
+	const handlers = new Map<string, Handler[]>();
 	const fallbackCalls: unknown[] = [];
 	const pi: Record<string, unknown> = {
-		on: (name: string, handler: Handler) => handlers.set(name, handler),
+		on: (name: string, handler: Handler) => { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
 		getThinkingLevel: () => "high",
 		appendEntry: (customType: string, data: unknown) => options.branch.push({ type: "custom", id: `x${++ids}`, customType, data: structuredClone(data) }),
 	};
@@ -220,8 +220,9 @@ function launch(options: {
 		},
 	};
 	const call = async (name: string, event: unknown) => {
-		const handler = handlers.get(name);
-		return handler ? handler(event, ctx) : undefined;
+		let result: unknown;
+		for (const handler of handlers.get(name) ?? []) { const r = await handler(event, ctx); if (r !== undefined) result = r; }
+		return result;
 	};
 	return {
 		model,

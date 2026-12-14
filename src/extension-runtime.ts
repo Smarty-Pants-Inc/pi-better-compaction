@@ -11,7 +11,7 @@ import type {
 	TurnEndEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { SettingsManager } from "@earendil-works/pi-coding-agent";
-import type { Message } from "@earendil-works/pi-ai";
+import type { Message, OpenAIResponsesCompat } from "@earendil-works/pi-ai";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import {
 	ANTHROPIC_BLOCK_REJECTED_ENTRY,
@@ -63,12 +63,12 @@ import { findLatestCompactionEntry, resolveLatestNativeCompactionEntry } from ".
 import { runNativeFallbackCompaction } from "./native-fallback";
 import {
 	alignPrunedInput,
-	collectLiveTailMessages,
 	extractFreshAuthoritativePreamble,
 	rewriteResponsesPayloadWithNativeReplay,
 	serializeLiveTailToResponsesInput,
+	serializeNativeReplayTail,
 } from "./payload-rewrite";
-import { getCompactionRequestExtras, getGrammarTools, rememberRequestContext } from "./request-context-cache";
+import { getCompactionRequestExtras, getHistoryProjection, rememberRequestContext } from "./request-context-cache";
 import { compactFittingPrefix, estimateInput, InputBoundary, inputLimit, refusedBeforeOutput, sizeRequest } from "./fitting-prefix";
 import {
 	isResponsesCompatiblePayload,
@@ -78,7 +78,7 @@ import {
 	resolveNativeCompactionEnvironment,
 	type NativeCompactionRuntime,
 } from "./runtime";
-import { serializeMessagesToCompactRequest, serializeMessagesToResponsesInput, type NativeCompactionRequestBody, type ResponsesInputItem } from "./serializer";
+import { acceptStoppedReplyProjection, clearStoppedReplyProjection, serializeMessagesToCompactRequest, serializeMessagesToResponsesInput, STOPPED_REPLY_PROJECTION_EVENT, type NativeCompactionRequestBody, type ResponsesInputItem } from "./serializer";
 import {
 	ANTHROPIC_COMPACTION_STRATEGY,
 	createNativeCompactionDetails,
@@ -320,7 +320,7 @@ async function runResponsesV1Compact(
 			...serializeLiveTailToResponsesInput({
 				model: runtime.currentModel,
 				entries: liveTailEntries,
-				grammarTools: getGrammarTools(runtime.model, getSessionId(ctx)),
+				...getHistoryProjection(runtime.model, getSessionId(ctx)),
 			}),
 		];
 		request = {
@@ -345,7 +345,7 @@ async function runResponsesV1Compact(
 					? buildAffinityRetiredSessionMessages(branchEntries, runtime.currentModel)
 					: buildSessionMessages(ctx),
 			instructions,
-			grammarTools: getGrammarTools(runtime.model, getSessionId(ctx)),
+			...getHistoryProjection(runtime.model, getSessionId(ctx)),
 		});
 	} else {
 		writeDebugArtifact(
@@ -468,8 +468,10 @@ async function runResponsesV2Compact(
 	inline?: { history: unknown[]; frame: number; limit: number },
 ): Promise<ResponsesCompactOutcome> {
 	let starts = new Map<number, Message>();
-	// Write grammar-tool calls as Pi sends them, so an inline history aligns and a split tail keeps their type.
-	const grammarTools = getGrammarTools(runtime.model, getSessionId(ctx));
+	// Rebuild history as this session's live requests show it (grammar-tool calls, stopped replies), so an
+	// inline history aligns and a split tail keeps Pi's item types (tracker #25624, #25654).
+	const projection = getHistoryProjection(runtime.model, getSessionId(ctx));
+	const { grammarTools } = projection;
 	const instructions = buildCompactionInstructions(ctx.getSystemPrompt(), event.customInstructions);
 	const latestNativeCompaction = resolveReplayableNativeCompaction(branchEntries, {
 		provider: runtime.provider,
@@ -485,51 +487,71 @@ async function runResponsesV2Compact(
 
 	let requestSource: "session-context" | "non-native-session-context" | "latest-native-replay";
 	let request: NativeCompactionRequestBody;
-	if (latestNativeCompaction.ok) {
-		requestSource = "latest-native-replay";
-		const { entry, index } = latestNativeCompaction;
-		const from = entry.details.keepResponse ? branchEntries.findIndex(item => item.id === entry.firstKeptEntryId) : index + 1;
-		if (from < 0) throw new InputBoundary();
-		const live = collectLiveTailMessages(branchEntries.slice(from).filter(item => item.id !== entry.id));
-		const tail = serializeMessagesToResponsesInput(runtime.currentModel, live, { messageStarts: starts, grammarTools });
-		const previous = cloneOpaqueWindow(entry.details.compactedWindow) as ResponsesInputItem[];
-		starts = new Map([...starts].map(([i, message]) => [previous.length + i, message]));
-		request = { model: runtime.currentModel.id, input: [...previous, ...tail], instructions };
-	} else if (
-		latestNativeCompaction.reason === "no-compaction" ||
-		latestNativeCompaction.reason === "affinity-retired" ||
-		canCompactFromSummary(latestNativeCompaction.latestCompaction) ||
-		(latestNativeCompaction.reason === "latest-compaction-not-native" && config.allowCompactionContinuityBreak)
-	) {
-		requestSource =
-			latestNativeCompaction.reason === "no-compaction" ? "session-context" : "non-native-session-context";
-		request = serializeMessagesToCompactRequest({
-			model: runtime.currentModel,
-			messages: latestNativeCompaction.reason === "affinity-retired"
-				? buildAffinityRetiredSessionMessages(branchEntries, runtime.currentModel)
-				: buildSessionMessages(ctx),
-			instructions,
-			messageStarts: starts,
-			grammarTools,
-		});
-	} else {
+	// One projection for every rebuild: grammar-tool calls and stopped replies as this session's requests show them.
+	const build = (stoppedReplies: boolean): NativeCompactionRequestBody | undefined => {
+		starts = new Map<number, Message>();
+		if (latestNativeCompaction.ok) {
+			requestSource = "latest-native-replay";
+			const { entry } = latestNativeCompaction;
+			// The live tail from the same whole-history projection replay verifies, numbered as Pi numbers it.
+			// Pi keeps section updates in place only when the model takes mid-conversation system messages
+			// (pi-ai openai-responses getCompat); otherwise it folds them into the leading prompt.
+			const compat = runtime.currentModel.compat as OpenAIResponsesCompat | undefined;
+			const tail = serializeNativeReplayTail({
+				model: runtime.currentModel, branchEntries, compactionEntry: entry, grammarTools, stoppedReplies,
+				sectionUpdates: !!inline && compat?.supportsMidConvoSystemMessages === true, messageStarts: starts,
+			});
+			// The checkpoint's boundary or first kept entry is gone: never send an unverifiable inline history.
+			if (!tail) {
+				if (inline) throw new InputBoundary();
+				return undefined;
+			}
+			const previous = cloneOpaqueWindow(entry.details.compactedWindow) as ResponsesInputItem[];
+			starts = new Map([...starts].map(([i, message]) => [previous.length + i, message]));
+			return { model: runtime.currentModel.id, input: [...previous, ...tail], instructions };
+		}
+		if (
+			latestNativeCompaction.reason === "no-compaction" ||
+			latestNativeCompaction.reason === "affinity-retired" ||
+			canCompactFromSummary(latestNativeCompaction.latestCompaction) ||
+			(latestNativeCompaction.reason === "latest-compaction-not-native" && config.allowCompactionContinuityBreak)
+		) {
+			requestSource =
+				latestNativeCompaction.reason === "no-compaction" ? "session-context" : "non-native-session-context";
+			return serializeMessagesToCompactRequest({
+				model: runtime.currentModel,
+				messages: latestNativeCompaction.reason === "affinity-retired"
+					? buildAffinityRetiredSessionMessages(branchEntries, runtime.currentModel)
+					: buildSessionMessages(ctx),
+				instructions,
+				messageStarts: starts,
+				grammarTools,
+				stoppedReplies,
+			});
+		}
+		return undefined;
+	};
+	const built = build(projection.stoppedReplies);
+	if (!built) {
 		writeDebugArtifact(
 			"compaction-event",
 			{
 				event: "session_before_compact.v2-compact-skip",
-				reason: latestNativeCompaction.reason,
+				reason: latestNativeCompaction.ok ? undefined : latestNativeCompaction.reason,
 				provider: runtime.provider,
 				api: runtime.api,
 				model: runtime.model,
 				baseUrl: runtime.baseUrl,
-				latestCompactionIndex: latestNativeCompaction.latestCompactionIndex,
-				latestCompactionIdentity: getCompactionIdentityDebugInfo(latestNativeCompaction.latestCompaction),
+				latestCompactionIndex: latestNativeCompaction.ok ? undefined : latestNativeCompaction.latestCompactionIndex,
+				latestCompactionIdentity: latestNativeCompaction.ok ? undefined : getCompactionIdentityDebugInfo(latestNativeCompaction.latestCompaction),
 			},
 			config,
 			ctx,
 		);
 		return { outcome: "failed" };
 	}
+	request = built;
+	requestSource = requestSource!;
 
 	const extras = getCompactionRequestExtras(runtime.model, getSessionId(ctx));
 	if (extras) {
@@ -539,7 +561,12 @@ async function runResponsesV2Compact(
 	if (inline) {
 		// Never replace history we cannot reconcile with the host. Keep the
 		// provider's actual projected outputs, including any retained spill paths.
-		if (!alignPrunedInput(inline.history, request.input)) throw new InputBoundary();
+		// A session not yet known to show stopped replies may still do so: try the other projection too.
+		if (!alignPrunedInput(inline.history, request.input)) {
+			const other = build(!projection.stoppedReplies);
+			if (!other || !alignPrunedInput(inline.history, other.input)) throw new InputBoundary();
+			request = { ...other, ...(extras ?? {}) };
+		}
 		request.input = inline.history as ResponsesInputItem[];
 	}
 	const limit = inline?.limit ?? routeInputLimit(ctx, runtime, event.preparation.settings?.reserveTokens);
@@ -547,7 +574,7 @@ async function runResponsesV2Compact(
 	// before_provider_request hook. Do not replay a previously uncertain
 	// send through this earlier path, including after a session reopen.
 	if (event.reason === "threshold" &&
-		sizeRequest({ ...request }, runtime.currentModel, branchEntries, true, limit).action === "block") {
+		sizeRequest({ ...request }, runtime.currentModel, branchEntries, true, limit, projection.stoppedReplies).action === "block") {
 		throw new InputBoundary();
 	}
 	let recovery = false;
@@ -1306,6 +1333,8 @@ async function preflight(
 	config: ExtensionConfig,
 	dependencies: ExtensionRuntimeDependencies,
 	state: RuntimeState,
+	// A replay already verified the fresh preamble, including interior section updates it validated.
+	verifiedPreamble?: { leadingInput: unknown[]; trailingInput: unknown[] },
 ) {
 	const model = runtime.currentModel;
 	if (config.compactionVersion !== "v2" || !(model.contextWindow > 0)) return payload;
@@ -1315,7 +1344,8 @@ async function preflight(
 	const limit = cache.get(key) ?? routeInputLimit(ctx, runtime);
 	cache.set(key, limit);
 	try {
-		const { action, tokens: tokensBefore } = sizeRequest(payload, model, branch, !state.seenRequest, limit);
+		const { stoppedReplies } = getHistoryProjection(runtime.model, getSessionId(ctx));
+		const { action, tokens: tokensBefore } = sizeRequest(payload, model, branch, !state.seenRequest, limit, stoppedReplies);
 		state.seenRequest = true;
 		state.measuring = action === "measure";
 		writeDebugArtifact("compaction-event", {
@@ -1325,9 +1355,9 @@ async function preflight(
 			return state.pendingResponsesReplay ? withOutputReserve(payload, runtime, limit) : payload;
 		}
 		if (action === "block") throw new InputBoundary();
-		const preamble = extractFreshAuthoritativePreamble(payload);
+		const preamble = verifiedPreamble ?? extractFreshAuthoritativePreamble(payload);
 		if (!preamble) throw new InputBoundary();
-		const { leadingInput, trailingInput } = preamble;
+		const { leadingInput, trailingInput } = preamble as { leadingInput: ResponsesInputItem[]; trailingInput: ResponsesInputItem[] };
 		const history = payload.input.slice(leadingInput.length, payload.input.length - trailingInput.length);
 		const frame = estimateInput({ ...payload, input: [...leadingInput, ...trailingInput] });
 		const event = {
@@ -1525,7 +1555,9 @@ async function handleBeforeProviderRequest(
 		ctx,
 	);
 
-	return preflight(rewrite.rewrittenPayload, runtime, branchEntries, ctx, config, dependencies, state);
+	return preflight(rewrite.rewrittenPayload, runtime, branchEntries, ctx, config, dependencies, state, {
+		leadingInput: rewrite.segments.freshPreamble, trailingInput: rewrite.segments.trailingPreamble,
+	});
 }
 
 // An opaque window has no recoverable transcript: /compact would make its loss permanent.
@@ -1796,6 +1828,11 @@ export function registerExtensionRuntime(
 		} catch { /* Optional synchronous host query: never disrupt event dispatch. */ }
 	}
 	pi.events?.on?.("pi:private-native-compaction:v1", offer);
+	// The Paperclip Pi driver announces how it shows aborted replies.
+	pi.events?.on?.(STOPPED_REPLY_PROJECTION_EVENT, acceptStoppedReplyProjection);
+	// Per session: the driver announces again at every session start (and at load), so a session never inherits
+	// a projection from an earlier session's extensions.
+	pi.on("session_shutdown", () => clearStoppedReplyProjection());
 	pi.events?.on?.("pi:native-overflow-eligible:v1", offer);
 	pi.on("session_before_compact", async (event, ctx) => {
 		const claimed = claims.get(event.signal);
