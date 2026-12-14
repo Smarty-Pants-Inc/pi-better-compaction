@@ -221,6 +221,10 @@ export async function compactFittingPrefix(plan: Plan) {
 			if (pending.size !== siblings.length || new Set(calls).size !== calls.length) valid = false;
 		}
 	}
+	// The newest message the person wrote, by provenance, in the prefix or the live tail: Pi serializes custom
+	// messages, bash executions and summaries as user items too, and those must not displace it.
+	let latestUser = -1;
+	for (const [index, message] of starts) if (isPiUserMessage(message) && index > latestUser) latestUser = index;
 	const boundary = () => new InputBoundary(calls);
 	let split = hasRetainedOutput || plan.forcePrefix || Math.max(plan.tokensBefore, estimate(input.length)) >= limit;
 	let end = input.length;
@@ -253,13 +257,12 @@ export async function compactFittingPrefix(plan: Plan) {
 			}
 		}
 		const prefix = input.slice(0, end);
-		// The newest message the person wrote, by provenance: Pi serializes custom messages, bash executions
-		// and summaries as user items too, and those must not displace it.
-		let newestUser = -1;
-		for (const [index, message] of starts) if (index < end && isPiUserMessage(message) && index > newestUser) newestUser = index;
-		// With none written since a previous checkpoint, the turn being continued is still the one that
-		// checkpoint kept, so a later checkpoint in the same turn keeps it by the same rule.
-		if (newestUser < 0 && plan.previousUser !== undefined && plan.previousUser < end) newestUser = plan.previousUser;
+		// Keep it whole if it is in the prefix. If it is in the live tail it is sent there verbatim, and no
+		// older prefix item is exempt from the per-item cap. With none written since a previous checkpoint,
+		// the turn being continued is still the one that checkpoint kept, so a later checkpoint in the same
+		// turn keeps it by the same rule.
+		let newestUser = latestUser < end ? latestUser : -1;
+		if (latestUser < 0 && plan.previousUser !== undefined && plan.previousUser < end) newestUser = plan.previousUser;
 		retainedIndices = [];
 		retained = buildRetainedMessages(prefix, undefined, plan.maxItemTokens, newestUser, retainedIndices);
 		newestRetained = retainedIndices.indexOf(newestUser);
@@ -283,9 +286,7 @@ export async function compactFittingPrefix(plan: Plan) {
 	if (replayFrame + estimateInput(window) >= limit) throw boundary();
 	for (const spill of spills) spill.index += retained.length + 1;
 	// Where the newest message the person wrote sits in the new window, for the next compaction: in the live
-	// tail if a newer one is there, else among the retained messages.
-	let tailUser = -1;
-	for (const [index, message] of starts) if (index >= end && isPiUserMessage(message) && index > tailUser) tailUser = index;
-	const newestUserIndex = tailUser >= 0 ? retained.length + 1 + tailUser - end : newestRetained >= 0 ? newestRetained : undefined;
+	// tail if it is there, else among the retained messages.
+	const newestUserIndex = latestUser >= end ? retained.length + 1 + latestUser - end : newestRetained >= 0 ? newestRetained : undefined;
 	return { ok: true as const, result, window, retained: retained.length, end, split, spills, newestUserIndex };
 }

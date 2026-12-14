@@ -11,7 +11,10 @@
 export const RETAINED_MESSAGE_TOKEN_BUDGET = 65_536;
 
 /**
- * Default per-item cap: messages larger than this are excluded even if they are of a retained role.
+ * Default per-item cap for older retained messages: one larger than this is excluded even if it is of a retained
+ * role. The newest user message a person wrote (chosen by provenance, or on a re-compaction with none written
+ * since, the previous checkpoint's last user item) is exempt: it stays whole while it fits
+ * RETAINED_MESSAGE_TOKEN_BUDGET and is cut, on character boundaries, only beyond it.
  * codex-rs uses 10_000; hosts that wrap the first prompt in a large envelope (Paperclip's is ~11k
  * estimated tokens) would lose their first message, so the default is higher and configurable
  * (`retainedMessageMaxItemTokens`).
@@ -121,7 +124,8 @@ function truncateUserMessage(item: Record<string, unknown>, maxTokens: number): 
  * (reverse order) and returned in their original chronological order.
  *
  * The newest user message a person wrote (not a custom message, bash execution or summary that Pi serializes
- * as a user item; the caller names it by provenance) is always kept, never skipped. It stays whole while it fits
+ * as a user item; the caller names it by provenance, or on a re-compaction with no message written since, as the
+ * previous checkpoint's last user item) is always kept, never skipped. It stays whole while it fits
  * `budget`, even when it is larger than `maxItemTokens`: Pi re-sends a kept user message unchanged. Only beyond
  * the budget is it cut, start and end kept around a marked cut on character boundaries. Otherwise the model
  * would see, after the checkpoint, an older instruction as the latest one and answer it (current codex-rs
