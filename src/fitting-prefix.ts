@@ -3,7 +3,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { ResponsesCompatibleRequestPayload } from "./runtime";
-import type { V2CompactionResult } from "./compact-client-v2";
+import type { V2CompactionFailure, V2CompactionResult } from "./compact-client-v2";
 import { estimateItemTokens, RETAINED_MESSAGE_TOKEN_BUDGET, selectRetainedMessages } from "./retained-messages";
 import type { NativeCompactionRequestBody, ResponsesInputItem } from "./serializer";
 
@@ -172,7 +172,7 @@ type Plan = {
 	/**
 	 * Pi's own text summary of the compacted range (it never rejects), read only once the native item has arrived;
 	 * it may already be under way. It opens the window, as Pi places its own summary, and counts against the
-	 * retained budget after the protected newest user message and before every other retained message.
+	 * retained budget after the protected messages and before every other retained message.
 	 */
 	textSummary?: () => Promise<TextSummaryOutcome>;
 	/**
@@ -180,6 +180,16 @@ type Plan = {
 	 * checkpoint's recorded `textSummaryIndex`. Never inferred from an item's text.
 	 */
 	summaryItems?: ReadonlySet<number>;
+	/**
+	 * Input positions of the messages the person wrote, by source: Pi's message before conversion (`role: "user"`),
+	 * or the previous checkpoint's recorded `personIndexes`. Only the newest of these is the protected message;
+	 * extension messages, bash output and branch summaries Pi shows as user items are ordinary retained messages.
+	 */
+	people?: ReadonlySet<number>;
+	/** Input positions of Fabric's inbound instructions, by source, or the previous checkpoint's record. */
+	instructions?: ReadonlySet<number>;
+	/** The session entry each input position was serialized from, where known. */
+	entryIds?: readonly (string | undefined)[];
 };
 
 export type TextSummaryOutcome = { ok: true; item: ResponsesInputItem; chars: number; summary: string } | { ok: false; reason: string };
@@ -240,6 +250,8 @@ export async function compactFittingPrefix(plan: Plan) {
 	let tail: ResponsesInputItem[] = [];
 	let retained: unknown[];
 	let sources: number[] = [];
+	// Whether the native-only selection had to leave out the latest earlier summary.
+	let summaryDropped = false;
 	let prefix: ResponsesInputItem[] = [];
 	let result: V2CompactionResult;
 	const spills: { toolCallId: string; timestamp: number; index: number }[] = [];
@@ -266,7 +278,7 @@ export async function compactFittingPrefix(plan: Plan) {
 			}
 		}
 		prefix = input.slice(0, end);
-		const selection = selectRetainedMessages(prefix, { maxItemTokens: plan.maxItemTokens, summaries: plan.summaryItems });
+		const selection = selectRetainedMessages(prefix, { maxItemTokens: plan.maxItemTokens, summaries: plan.summaryItems, people: plan.people, instructions: plan.instructions });
 		if (!selection.ok) {
 			// The newest instruction cannot be kept: refuse before sending anything rather than commit a window
 			// without it.
@@ -275,6 +287,7 @@ export async function compactFittingPrefix(plan: Plan) {
 		}
 		retained = selection.items;
 		sources = selection.sources;
+		summaryDropped = !!selection.summaryDropped;
 		if (split && replayFrame + estimateInput([...retained, ...tail]) >= limit) throw boundary();
 		try {
 			result = await plan.execute({ ...request, input: prefix }, split);
@@ -294,10 +307,10 @@ export async function compactFittingPrefix(plan: Plan) {
 	let window = [...retained, result.compactionItem, ...tail];
 	if (replayFrame + estimateInput(window) >= limit) throw boundary();
 	// Pi's text summary opens the window, where Pi puts its own summary, so the model reads it beside the opaque
-	// item. The newest message the person wrote is reserved first: the summary takes the retained budget it leaves
-	// and the other retained messages get the rest, and a summary that would cut or drop that message is
-	// declined. An earlier summary it replaces is not retained again. A summary that does not fit leaves the
-	// window native-only, as it was.
+	// item. The protected messages (the person's newest, and Fabric's newest instruction) are reserved first, whole:
+	// the summary takes the retained budget they leave and the other retained messages get the rest. A summary that
+	// would displace them does not fit, and the checkpoint is then declined (below). An earlier summary it replaces
+	// is not retained again.
 	let textSummary: TextSummaryRecord | undefined;
 	if (plan.textSummary) {
 		const outcome = await plan.textSummary();
@@ -307,26 +320,52 @@ export async function compactFittingPrefix(plan: Plan) {
 			const kept = tokens < RETAINED_MESSAGE_TOKEN_BUDGET
 				? selectRetainedMessages(prefix, {
 					maxItemTokens: plan.maxItemTokens, summaryTokens: tokens, summaries: plan.summaryItems, dropSummaries: true,
+					people: plan.people, instructions: plan.instructions,
 				})
 				: undefined;
 			const candidate = kept?.ok ? [outcome.item, ...kept.items, result.compactionItem, ...tail] : undefined;
-			// Over the budget alone, or no room beside the protected newest user message.
+			// Over the budget alone, or no room beside the protected messages.
 			if (!candidate) textSummary = { ok: false, reason: "over-budget" };
 			else if (replayFrame + estimateInput(candidate) >= limit) textSummary = { ok: false, reason: "no-room" };
 			else {
 				retained = (kept as { items: unknown[] }).items;
-				sources = [];
+				sources = (kept as { sources: number[] }).sources;
+				summaryDropped = false;
 				window = candidate;
 				textSummary = { ok: true, summary: outcome.summary, chars: outcome.chars, index: 0 };
 			}
 		}
+	}
+	// KEPT or DECLINED: a window whose earlier decisions would be only in the opaque item is never committed. A
+	// requested summary that failed, did not fit or could not be established declines the checkpoint; without one
+	// requested, the window must still carry the last readable summary. Inline (split), nothing is sent instead.
+	if (textSummary && !textSummary.ok) {
+		if (split) throw boundary();
+		return { ok: false as const, failure: { ok: false, reason: "text-summary-unavailable", summaryReason: textSummary.reason } as V2CompactionFailure };
+	}
+	if (!textSummary?.ok && summaryDropped) {
+		if (split) throw boundary();
+		return { ok: false as const, failure: { ok: false, reason: "summary-not-kept" } as V2CompactionFailure };
 	}
 	// Where the window's generated summary sits: the new one, or (native-only) an earlier one it still carries as
 	// a retained message, so the next checkpoint knows that item by position, not by its text.
 	let summaryIndex: number | undefined = textSummary?.ok ? textSummary.index : undefined;
 	if (summaryIndex === undefined) sources.forEach((source, at) => { if (plan.summaryItems?.has(source)) summaryIndex = at; });
 	// The items before the live tail: the text summary, if there is one, the retained messages and the opaque item.
-	const items = retained.length + (textSummary?.ok ? 2 : 1);
+	const opening = textSummary?.ok ? 1 : 0;
+	const items = retained.length + opening + 1;
 	for (const spill of spills) spill.index += items;
-	return { ok: true as const, result, window, retained: retained.length, end, split, spills, textSummary, summaryIndex };
+	// Where the person's messages sit in the window, by source, so the next checkpoint knows them by position, not
+	// by role: the retained ones, then any in the live tail.
+	const positions = (known: ReadonlySet<number> | undefined) => known && [
+		...sources.flatMap((source, at) => (known.has(source) ? [opening + at] : [])),
+		...tail.flatMap((_, i) => (known.has(end + i) ? [items + i] : [])),
+	];
+	const personIndexes = positions(plan.people);
+	const instructionIndexes = positions(plan.instructions);
+	const entryOf = (position: number) => plan.entryIds?.[position] ?? null;
+	const entryIds = plan.entryIds && [
+		...(opening ? [null] : []), ...sources.map(entryOf), null, ...tail.map((_, i) => entryOf(end + i)),
+	];
+	return { ok: true as const, result, window, retained: retained.length, end, split, spills, textSummary, summaryIndex, personIndexes, instructionIndexes, entryIds };
 }
