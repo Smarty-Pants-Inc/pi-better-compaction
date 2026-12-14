@@ -1166,6 +1166,11 @@ function usesPiSummary(api: string | undefined, branch: readonly SessionEntry[] 
 
 // Pi's standalone summary request: the serialized conversation plus at most this much prompt.
 const PI_SUMMARY_PROMPT_CHARS = 3_000;
+// Pi's own estimate for a summary request (pi-ai utils/estimate.js and api/simple-options.js): the locked
+// Pi uses four characters per token and a 4,096 margin, later Pi 3.5 and up to 15% of the window. Use the
+// stricter of each, so no supported Pi can starve the summary's output where this gate allows it.
+const PI_CHARS_PER_TOKEN = 3.5;
+const piContextSafetyTokens = (contextWindow: number) => Math.max(4_096, Math.ceil(0.15 * contextWindow));
 
 // The gate decides between Pi's summary and native compaction only where native compaction is configured.
 function gatesPiSummary(ctx: ExtensionContext, config: ExtensionConfig): boolean {
@@ -1173,24 +1178,56 @@ function gatesPiSummary(ctx: ExtensionContext, config: ExtensionConfig): boolean
 	return config.enabled && !!api && config.responsesCompactApis.includes(api) && usesPiSummary(api, ctx.sessionManager.getBranch(), config);
 }
 
+/**
+ * The messages Pi keeps after the cut, as the model sees them: Pi's session projection (the one the
+ * native request is built from, see buildSessionMessages), from the projected entry whose source is
+ * the first kept entry. Context edits are applied there: a replacement is sized as replaced, and an
+ * omitted message is not sized at all.
+ */
+function keptMessages(ctx: ExtensionContext, firstKeptEntryId: string): AgentMessage[] {
+	const manager = ctx.sessionManager as unknown as {
+		buildSessionProjection?: () => { entries?: ReadonlyArray<{ sourceEntry: SessionEntry; messages: readonly AgentMessage[] }> };
+	};
+	const projected = typeof manager.buildSessionProjection === "function" ? manager.buildSessionProjection().entries : undefined;
+	if (Array.isArray(projected)) {
+		const first = projected.findIndex(entry => entry.sourceEntry.id === firstKeptEntryId);
+		return first < 0 ? [] : projected.slice(first).flatMap(entry => [...entry.messages]);
+	}
+	// A Pi without projected entries has no context edits: the raw messages are what the model sees.
+	const branch = ctx.sessionManager.getBranch();
+	const first = branch.findIndex(entry => entry.id === firstKeptEntryId);
+	return first < 0 ? [] : branch.slice(first).flatMap(entry => entry.type === "message" ? [entry.message] : []);
+}
+
 // Pi's summary is used only when it is safe; otherwise the branch compacts natively, as before.
 function piSummaryIsSafe(event: SessionBeforeCompactEvent, ctx: ExtensionContext): boolean {
 	const model = ctx.model;
 	if (!model) return false;
-	const { messagesToSummarize, turnPrefixMessages, previousSummary, settings, firstKeptEntryId } = event.preparation;
+	const { messagesToSummarize, turnPrefixMessages, isSplitTurn, previousSummary, settings, firstKeptEntryId } = event.preparation;
 	try {
-		// Pi sizes the summary's output as the window left after its input estimate (chars/3.5) and a
-		// 4,096-token margin. Prose near the threshold can leave almost nothing.
+		// Pi caps each summary request's output at the window left after its input estimate and a margin.
+		// Prose near the threshold can leave almost nothing. A split turn is two requests, each sized on its
+		// own: the history (with the previous summary) asks for 0.8 x reserve, the turn prefix for 0.5 x.
+		// The custom focus is counted on both: Pi 0.87 sends it with the history only, later Pi with both.
 		if (model.contextWindow > 0) {
-			const chars = serializeConversation(convertToLlm([...messagesToSummarize, ...turnPrefixMessages])).length +
-				(previousSummary?.length ?? 0) + (event.customInstructions?.length ?? 0) + PI_SUMMARY_PROMPT_CHARS;
-			const output = model.contextWindow - Math.ceil(chars / 3.5) - 4096;
-			if (output < Math.max(16_384, 0.8 * (settings?.reserveTokens ?? 0))) return false;
+			const reserve = settings?.reserveTokens ?? 0;
+			const prompt = PI_SUMMARY_PROMPT_CHARS + (event.customInstructions?.length ?? 0);
+			const conversation = (messages: AgentMessage[]) => serializeConversation(convertToLlm(messages)).length;
+			const split = isSplitTurn && turnPrefixMessages.length > 0;
+			const requests: Array<{ chars: number; output: number }> = [];
+			if (!split || messagesToSummarize.length > 0) {
+				requests.push({ chars: conversation(messagesToSummarize) + (previousSummary?.length ?? 0) + prompt, output: 0.8 * reserve });
+			}
+			if (split) requests.push({ chars: conversation(turnPrefixMessages) + prompt, output: 0.5 * reserve });
+			for (const request of requests) {
+				const room = model.contextWindow - Math.ceil(request.chars / PI_CHARS_PER_TOKEN) - piContextSafetyTokens(model.contextWindow);
+				// A summary needs real output room, not the whole requested allowance: at least 16,384 tokens,
+				// and the request's own allowance up to 32,768.
+				if (room < Math.max(16_384, Math.min(request.output, 32_768))) return false;
+			}
 		}
 		// Pi keeps recent messages whole. The native path spills a kept result that alone cannot fit.
-		const branch = ctx.sessionManager.getBranch();
-		const first = branch.findIndex(entry => entry.id === firstKeptEntryId);
-		const kept = first < 0 ? [] : branch.slice(first).flatMap(entry => entry.type === "message" ? [entry.message] : []);
+		const kept = keptMessages(ctx, firstKeptEntryId);
 		if (!kept.length) return true;
 		const limit = routeInputLimit(ctx, { currentModel: model }, settings?.reserveTokens);
 		// The native request's own frame: instructions plus this session's cached request fields (tool schemas included).
@@ -1202,6 +1239,23 @@ function piSummaryIsSafe(event: SessionBeforeCompactEvent, ctx: ExtensionContext
 	} catch {
 		return false;
 	}
+}
+
+/**
+ * Pi carries the previous checkpoint's file lists into the next one, except from a checkpoint a hook
+ * returned (`fromHook`). This extension returns Pi's own summary, whose details are Pi's own file
+ * lists; add them to Pi's preparation as Pi adds its own, so the next checkpoint still lists them,
+ * whichever path then writes it. A native checkpoint carries no file lists.
+ */
+function carryHookFileLists(event: SessionBeforeCompactEvent, branch: readonly SessionEntry[]): void {
+	const fileOps = (event.preparation as { fileOps?: { read?: unknown; edited?: unknown } }).fileOps;
+	if (!(fileOps?.read instanceof Set) || !(fileOps.edited instanceof Set)) return;
+	const latest = findLatestCompactionEntry(branch);
+	if (!latest?.fromHook || !latest.details || isNativeCompactionDetails(latest.details)) return;
+	const { readFiles, modifiedFiles } = latest.details as { readFiles?: unknown; modifiedFiles?: unknown };
+	const paths = (value: unknown) => Array.isArray(value) ? value.filter((path): path is string => typeof path === "string") : [];
+	for (const path of paths(readFiles)) fileOps.read.add(path);
+	for (const path of paths(modifiedFiles)) fileOps.edited.add(path);
 }
 
 // Own only the managed V2 Responses path. Decide synchronously, before auth or
@@ -2065,6 +2119,7 @@ export function registerExtensionRuntime(
 			return { cancel: true };
 		};
 		try {
+			carryHookFileLists(event, event.branchEntries ?? ctx.sessionManager.getBranch());
 			config = claimed ?? dependencies.loadExtensionConfig().config;
 			if (gatesPiSummary(ctx, config)) {
 				if (!piSummaryIsSafe(event, ctx)) {
