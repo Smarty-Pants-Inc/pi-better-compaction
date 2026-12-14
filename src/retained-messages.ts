@@ -134,6 +134,8 @@ export function buildRetainedMessages(
 	maxItemTokens: number = MAX_SINGLE_ITEM_TOKENS,
 	/** Index of the newest message a person wrote; by default the last user item. -1: none to keep. */
 	newestUserIndex?: number,
+	/** Filled with the input index of each returned item, in order. */
+	selectedIndices?: number[],
 ): unknown[] {
 	let newestUser = newestUserIndex ?? -1;
 	if (newestUserIndex === undefined) {
@@ -174,5 +176,6 @@ export function buildRetainedMessages(
 
 	// Return in original chronological order.
 	selected.sort((left, right) => left.index - right.index);
+	selectedIndices?.push(...selected.map((entry) => entry.index));
 	return selected.map((entry) => structuredClone(entry.item));
 }

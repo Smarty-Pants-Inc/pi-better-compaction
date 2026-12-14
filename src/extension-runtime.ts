@@ -589,8 +589,20 @@ async function runResponsesV2Compact(
 			break;
 		}
 	}
+	// A second compaction in one long tool turn: the newest message the person wrote may sit in the previous
+	// window, whose opaque items have no messageStarts. Carry its recorded position forward; a checkpoint from
+	// before this record falls back to the last user item of that window.
+	let carriedUserIndex: number | undefined;
+	if (requestSource! === "latest-native-replay" && latestNativeCompaction.ok) {
+		const previous = latestNativeCompaction.entry.details.compactedWindow;
+		carriedUserIndex = latestNativeCompaction.entry.details.newestUserIndex;
+		for (let i = 0; carriedUserIndex === undefined && i < previous.length; i++) {
+			const item = previous[previous.length - 1 - i] as { role?: unknown } | null;
+			if (item && typeof item === "object" && item.role === "user") carriedUserIndex = previous.length - 1 - i;
+		}
+	}
 	const fitted = await compactFittingPrefix({
-		ctx, model: runtime.currentModel, request, starts, limit,
+		ctx, model: runtime.currentModel, request, starts, limit, carriedUserIndex,
 		maxItemTokens: config.retainedMessageMaxItemTokens,
 		tokensBefore: event.preparation.tokensBefore,
 		forcePrefix: !!inline || recovery,
@@ -657,6 +669,7 @@ async function runResponsesV2Compact(
 	}
 
 	if (fitted.spills.length && !inline) details.spills = fitted.spills;
+	if (fitted.newestUserIndex !== undefined) details.newestUserIndex = fitted.newestUserIndex;
 
 	// V2 blob is encrypted; no summary text can be extracted.
 	const compaction = createNativeCompactionResult({
