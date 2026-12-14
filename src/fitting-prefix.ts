@@ -4,7 +4,7 @@ import type { Message } from "@earendil-works/pi-ai";
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { ResponsesCompatibleRequestPayload } from "./runtime";
 import type { V2CompactionResult } from "./compact-client-v2";
-import { buildRetainedMessages } from "./retained-messages";
+import { buildRetainedMessages, estimateItemTokens, RETAINED_MESSAGE_TOKEN_BUDGET } from "./retained-messages";
 import { isPiUserMessage, type NativeCompactionRequestBody, type ResponsesInputItem } from "./serializer";
 
 // Pi's projection uses four characters per token; pi-ai's no-usage and
@@ -172,7 +172,17 @@ type Plan = {
 	forcePrefix: boolean;
 	tokensBefore: number;
 	execute: (request: NativeCompactionRequestBody, split: boolean) => Promise<V2CompactionResult>;
+	/**
+	 * Pi's own text summary of the compacted range, already requested (it never rejects). Once the native item
+	 * arrives it opens the window, as Pi places its own summary, and counts against the retained budget first.
+	 */
+	textSummary?: Promise<TextSummaryOutcome>;
 };
+
+export type TextSummaryOutcome = { ok: true; item: ResponsesInputItem; chars: number; summary: string } | { ok: false; reason: string };
+
+/** What the window carries beside the opaque item: a text summary (its text, size and position), or why not. */
+export type TextSummaryRecord = { ok: true; summary: string; chars: number; index: number } | { ok: false; reason: string };
 
 /**
  * Boundaries are serializer offsets, not inferred runs of function_call items:
@@ -232,6 +242,8 @@ export async function compactFittingPrefix(plan: Plan) {
 	let retained: unknown[];
 	let retainedIndices: number[] = [];
 	let newestRetained = -1;
+	let prefix: ResponsesInputItem[] = [];
+	let newestUser = -1;
 	let result: V2CompactionResult;
 	const spills: { toolCallId: string; timestamp: number; index: number }[] = [];
 	while (true) {
@@ -256,12 +268,12 @@ export async function compactFittingPrefix(plan: Plan) {
 				} catch { throw boundary(); }
 			}
 		}
-		const prefix = input.slice(0, end);
+		prefix = input.slice(0, end);
 		// Keep it whole if it is in the prefix. If it is in the live tail it is sent there verbatim, and no
 		// older prefix item is exempt from the per-item cap. With none written since a previous checkpoint,
 		// the turn being continued is still the one that checkpoint kept, so a later checkpoint in the same
 		// turn keeps it by the same rule.
-		let newestUser = latestUser < end ? latestUser : -1;
+		newestUser = latestUser < end ? latestUser : -1;
 		if (latestUser < 0 && plan.previousUser !== undefined && plan.previousUser < end) newestUser = plan.previousUser;
 		retainedIndices = [];
 		retained = buildRetainedMessages(prefix, undefined, plan.maxItemTokens, newestUser, retainedIndices);
@@ -282,11 +294,39 @@ export async function compactFittingPrefix(plan: Plan) {
 		if (split) throw boundary();
 		split = true;
 	}
-	const window = [...retained, result.compactionItem, ...tail];
+	let window = [...retained, result.compactionItem, ...tail];
 	if (replayFrame + estimateInput(window) >= limit) throw boundary();
-	for (const spill of spills) spill.index += retained.length + 1;
+	// Pi's text summary opens the window, where Pi puts its own summary, so the model reads it beside the opaque
+	// item. It is the most important carried content, so it takes the retained budget first and the retained
+	// messages get what is left; an earlier summary it replaces is not retained again. A summary that does not
+	// fit leaves the window native-only, as it was.
+	let textSummary: TextSummaryRecord | undefined;
+	if (plan.textSummary) {
+		const outcome = await plan.textSummary;
+		if (!outcome.ok) textSummary = outcome;
+		else {
+			const tokens = estimateItemTokens(outcome.item);
+			const indices: number[] = [];
+			const kept = tokens < RETAINED_MESSAGE_TOKEN_BUDGET
+				? buildRetainedMessages(prefix, RETAINED_MESSAGE_TOKEN_BUDGET - tokens, plan.maxItemTokens, newestUser, indices, true)
+				: undefined;
+			const candidate = kept && [outcome.item, ...kept, result.compactionItem, ...tail];
+			if (!kept) textSummary = { ok: false, reason: "over-budget" };
+			else if (replayFrame + estimateInput(candidate) >= limit) textSummary = { ok: false, reason: "no-room" };
+			else {
+				retained = kept;
+				window = candidate!;
+				newestRetained = indices.indexOf(newestUser);
+				if (newestRetained >= 0) newestRetained++;
+				textSummary = { ok: true, summary: outcome.summary, chars: outcome.chars, index: 0 };
+			}
+		}
+	}
+	// The items before the live tail: the text summary, if there is one, the retained messages and the opaque item.
+	const items = retained.length + (textSummary?.ok ? 2 : 1);
+	for (const spill of spills) spill.index += items;
 	// Where the newest message the person wrote sits in the new window, for the next compaction: in the live
 	// tail if it is there, else among the retained messages.
-	const newestUserIndex = latestUser >= end ? retained.length + 1 + latestUser - end : newestRetained >= 0 ? newestRetained : undefined;
-	return { ok: true as const, result, window, retained: retained.length, end, split, spills, newestUserIndex };
+	const newestUserIndex = latestUser >= end ? items + latestUser - end : newestRetained >= 0 ? newestRetained : undefined;
+	return { ok: true as const, result, window, retained: retained.length, end, split, spills, newestUserIndex, textSummary };
 }

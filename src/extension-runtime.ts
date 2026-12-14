@@ -61,6 +61,8 @@ import {
 import { writeDebugArtifact } from "./debug";
 import { findLatestCompactionEntry, resolveLatestNativeCompactionEntry } from "./details-store";
 import { runNativeFallbackCompaction } from "./native-fallback";
+import { isCheckpointSummaryItem } from "./retained-messages";
+import { checkpointSummaryItem, createCheckpointSummaryGenerator, type GenerateCheckpointSummary } from "./checkpoint-summary";
 import {
 	alignPrunedInput,
 	extractFreshAuthoritativePreamble,
@@ -69,7 +71,7 @@ import {
 	serializeNativeReplayTail,
 } from "./payload-rewrite";
 import { getCompactionRequestExtras, getHistoryProjection, rememberRequestContext } from "./request-context-cache";
-import { compactFittingPrefix, estimateInput, InputBoundary, inputLimit, refusedBeforeOutput, sizeRequest } from "./fitting-prefix";
+import { compactFittingPrefix, estimateInput, InputBoundary, inputLimit, refusedBeforeOutput, sizeRequest, type TextSummaryOutcome } from "./fitting-prefix";
 import {
 	isResponsesCompatiblePayload,
 	isSupportedApi,
@@ -136,6 +138,8 @@ export type ExtensionRuntimeDependencies = {
 	executeV2Compaction: typeof executeV2Compaction;
 	runNativeFallbackCompaction: typeof runNativeFallbackCompaction;
 	executeAnthropicCompaction: typeof executeAnthropicCompaction;
+	/** Pi's text summary kept beside each opaque Responses checkpoint (checkpoint-summary.ts). */
+	generateCheckpointSummary?: GenerateCheckpointSummary;
 	/** The launcher's per-launch route mask; default: read beside Pi's agent files. */
 	readRouteMask?: () => RouteMask;
 };
@@ -171,6 +175,8 @@ type RuntimeState = {
 	/** Append a custom session entry (Pi's appendEntry). */
 	record?: (customType: string, data: unknown) => void;
 	pendingInline?: NativeCompactionDetails;
+	/** Pi's text summary of the pending inline checkpoint, committed with it. */
+	pendingInlineSummary?: string;
 	measuring?: boolean;
 	seenRequest?: boolean;
 	inputLimits?: Map<string, number>;
@@ -187,6 +193,8 @@ type RuntimeState = {
 	resendAfterAffinityRecovery?: boolean;
 	/** At most one affinity recovery per user prompt. */
 	affinityRecoveryUsed?: boolean;
+	/** Reasons already warned about for a native checkpoint kept without its text summary. */
+	warnedTextSummary?: Set<string>;
 };
 
 /**
@@ -258,6 +266,7 @@ const DEFAULT_DEPENDENCIES: ExtensionRuntimeDependencies = {
 	executeV2Compaction,
 	runNativeFallbackCompaction,
 	executeAnthropicCompaction,
+	generateCheckpointSummary: createCheckpointSummaryGenerator(),
 };
 
 function buildCompactionRequestMeta(event: SessionBeforeCompactEvent): NativeCompactionRequestMeta {
@@ -515,6 +524,18 @@ async function runResponsesV1Compact(
 }
 
 /**
+ * A native checkpoint committed without its text summary: once per reason per session, never silent, fixed text.
+ * It is still the checkpoint the provider wrote, only without the text beside it.
+ */
+function warnNativeOnly(ctx: ExtensionContext, state: RuntimeState, details: NativeCompactionDetails | undefined): void {
+	if (details?.textSummary !== false) return;
+	const reason = details.textSummaryReason ?? "unknown";
+	if (reason === "aborted" || (state.warnedTextSummary ??= new Set()).has(reason)) return;
+	state.warnedTextSummary.add(reason);
+	notifyLoud(ctx, `native compaction kept without a text summary (${reason}); earlier details rely on the provider's checkpoint`);
+}
+
+/**
  * V2 compaction: stream a Responses request with compaction_trigger appended.
  * On success, returns retained messages + encrypted compaction blob.
  */
@@ -526,6 +547,8 @@ async function runResponsesV2Compact(
 	dependencies: ExtensionRuntimeDependencies,
 	branchEntries: readonly SessionEntry[] = ctx.sessionManager.getBranch(),
 	inline?: { history: unknown[]; frame: number; limit: number },
+	/** Also write Pi's own text summary of the compacted range, beside the opaque item. */
+	textSummary?: { thinkingLevel?: ThinkingLevel },
 ): Promise<ResponsesCompactOutcome> {
 	let starts = new Map<number, Message>();
 	let previousUser: number | undefined;
@@ -575,7 +598,10 @@ async function runResponsesV2Compact(
 			// to its last user item.
 			previousUser = entry.details.newestUserIndex;
 			if (previousUser === undefined) {
-				for (let i = 0; i < previous.length; i++) if ((previous[i] as { role?: unknown }).role === "user") previousUser = i;
+				// Its text summary is a user item too, but no message a person wrote.
+				for (let i = 0; i < previous.length; i++) {
+					if ((previous[i] as { role?: unknown }).role === "user" && !isCheckpointSummaryItem(previous[i])) previousUser = i;
+				}
 			}
 			return { model: runtime.currentModel.id, input: [...previous, ...tail], instructions };
 		}
@@ -658,22 +684,54 @@ async function runResponsesV2Compact(
 			break;
 		}
 	}
-	const fitted = await compactFittingPrefix({
-		ctx, model: runtime.currentModel, request, starts, limit, previousUser,
-		maxItemTokens: config.retainedMessageMaxItemTokens,
-		tokensBefore: event.preparation.tokensBefore,
-		forcePrefix: !!inline || recovery,
-		replayFrame: inline?.frame,
-		execute: (prefix, split) => {
+	// Pi's own text summary, requested beside the native one so it adds no wait of its own: the provider's opaque
+	// item need not carry every fact of the compacted range. It is placed in the window once both arrive.
+	const summaryAbort = new AbortController();
+	const stopSummary = () => summaryAbort.abort();
+	event.signal.addEventListener("abort", stopSummary, { once: true });
+	const latestCompaction = findLatestCompactionEntry(branchEntries);
+	const pendingSummary = textSummary && dependencies.generateCheckpointSummary
+		? dependencies.generateCheckpointSummary({
+			ctx, event, config, branchEntries, signal: summaryAbort.signal,
+			thinkingLevel: textSummary.thinkingLevel, sessionId: getSessionId(ctx),
+			...(inline ? { inline: {
+				messages: buildSessionMessages(ctx),
+				previousSummary: latestCompaction && hasPlainSummary(latestCompaction) ? latestCompaction.summary : undefined,
+			} } : {}),
+		}).then((summary): TextSummaryOutcome => {
+			const { summary: text, ...record } = summary as { summary?: string };
 			writeDebugArtifact("compaction-event", {
-				event: "responses-input-budget", inputLimit: limit, model: runtime.model, action: split ? "prefix" : "full",
+				event: "session_before_compact.v2-text-summary", ...record, ...(text !== undefined ? { chars: text.length } : {}),
 			}, config, ctx);
-			return dependencies.executeV2Compaction({
-				runtime, request: prefix, signal: event.signal, settings: config, context: ctx,
-				...(split ? { maxRetries: 0 } : {}),
-			});
-		},
-	});
+			if (!summary.ok) return { ok: false, reason: summary.reason };
+			const item = summary.summary ? checkpointSummaryItem(runtime.currentModel, summary.summary, event.preparation.tokensBefore) : undefined;
+			return item ? { ok: true, item, chars: summary.summary.length, summary: summary.summary } : { ok: false, reason: "unserializable" };
+		}).catch((): TextSummaryOutcome => ({ ok: false, reason: summaryAbort.signal.aborted ? "aborted" : "compact-failed" }))
+		: undefined;
+	let fitted: Awaited<ReturnType<typeof compactFittingPrefix>>;
+	try {
+		fitted = await compactFittingPrefix({
+			ctx, model: runtime.currentModel, request, starts, limit, previousUser,
+			maxItemTokens: config.retainedMessageMaxItemTokens,
+			tokensBefore: event.preparation.tokensBefore,
+			forcePrefix: !!inline || recovery,
+			replayFrame: inline?.frame,
+			textSummary: pendingSummary,
+			execute: (prefix, split) => {
+				writeDebugArtifact("compaction-event", {
+					event: "responses-input-budget", inputLimit: limit, model: runtime.model, action: split ? "prefix" : "full",
+				}, config, ctx);
+				return dependencies.executeV2Compaction({
+					runtime, request: prefix, signal: event.signal, settings: config, context: ctx,
+					...(split ? { maxRetries: 0 } : {}),
+				});
+			},
+		});
+	} finally {
+		// Without a native item the summary has no place here; a fallback writes its own.
+		event.signal.removeEventListener("abort", stopSummary);
+		summaryAbort.abort();
+	}
 	if (!fitted.ok) {
 		const v2Result = fitted.failure;
 		writeDebugArtifact(
@@ -689,6 +747,8 @@ async function runResponsesV2Compact(
 		);
 		return v2Result.reason === "aborted" ? { outcome: "aborted" } : { outcome: "failed", failure: { reason: v2Result.reason, status: v2Result.status } };
 	}
+	// Stopped while the summary was written: cancel, as for a stopped native request.
+	if (event.signal.aborted) return { outcome: "aborted" };
 
 	const { result: v2Result, window: compactedWindow } = fitted;
 
@@ -727,11 +787,21 @@ async function runResponsesV2Compact(
 
 	if (fitted.spills.length && !inline) details.spills = fitted.spills;
 	if (fitted.newestUserIndex !== undefined) details.newestUserIndex = fitted.newestUserIndex;
+	// Content-free record of the text summary: its size and position, or why the checkpoint is native-only.
+	if (fitted.textSummary?.ok) {
+		details.textSummary = true;
+		details.textSummaryChars = fitted.textSummary.chars;
+		details.textSummaryIndex = fitted.textSummary.index;
+	} else if (fitted.textSummary) {
+		details.textSummary = false;
+		details.textSummaryReason = fitted.textSummary.reason;
+	}
 
-	// V2 blob is encrypted; no summary text can be extracted.
+	// The V2 item is encrypted; the entry's summary is Pi's text summary kept beside it, else the placeholder.
 	const compaction = createNativeCompactionResult({
 		firstKeptEntryId: event.preparation.firstKeptEntryId,
 		tokensBefore: event.preparation.tokensBefore,
+		summary: fitted.textSummary?.ok ? fitted.textSummary.summary : undefined,
 		details,
 	});
 
@@ -749,6 +819,9 @@ async function runResponsesV2Compact(
 			compactResponseId: v2Result.responseId,
 			retainedMessageCount: fitted.retained,
 			compactedItems: compactedWindow.length,
+			textSummary: details.textSummary,
+			textSummaryChars: details.textSummaryChars,
+			textSummaryReason: details.textSummaryReason,
 			usage: v2Result.usage,
 			firstKeptEntryId: event.preparation.firstKeptEntryId,
 		},
@@ -1237,12 +1310,14 @@ async function handleSessionBeforeCompact(
 		let responsesOutcome: ResponsesCompactOutcome;
 
 		if (config.compactionVersion === "v2") {
-			responsesOutcome = await runResponsesV2Compact(event, ctx, config, resolution.runtime, dependencies);
+			responsesOutcome = await runResponsesV2Compact(event, ctx, config, resolution.runtime, dependencies,
+				undefined, undefined, { thinkingLevel: state.getThinkingLevel?.() });
 		} else {
 			responsesOutcome = await runResponsesV1Compact(event, ctx, config, resolution.runtime, dependencies);
 		}
 
 		if (responsesOutcome.outcome === "success") {
+			warnNativeOnly(ctx, state, responsesOutcome.compaction.details);
 			return { compaction: responsesOutcome.compaction };
 		}
 		if (responsesOutcome.outcome === "aborted") {
@@ -1564,14 +1639,17 @@ async function preflight(
 			preparation: { firstKeptEntryId: branch.at(-1)?.id, tokensBefore },
 			signal: ctx.signal ?? new AbortController().signal,
 		} as SessionBeforeCompactEvent;
-		const result = await runResponsesV2Compact(event, ctx, config, runtime, dependencies, branch, { history, frame, limit });
+		const result = await runResponsesV2Compact(event, ctx, config, runtime, dependencies, branch, { history, frame, limit },
+			{ thinkingLevel: state.getThinkingLevel?.() });
 		if (result.outcome !== "success" || !result.compaction.details) throw new InputBoundary();
 		const details = result.compaction.details;
+		warnNativeOnly(ctx, state, details);
 		const rewritten = withOutputReserve({
 			...payload, input: [...leadingInput, ...details.compactedWindow, ...trailingInput],
 		}, runtime, limit);
 		if (estimateInput(rewritten) >= limit) throw new InputBoundary();
 		state.pendingInline = { ...details, keepResponse: true };
+		state.pendingInlineSummary = result.compaction.summary;
 		return rewritten;
 	} catch (error) {
 		refuseInput(ctx, error);
@@ -2093,6 +2171,7 @@ export function registerExtensionRuntime(
 	pi.on("before_agent_start", () => {
 		state.measuring = false;
 		state.pendingInline = undefined;
+		state.pendingInlineSummary = undefined;
 		state.affinityRecoveryUsed = false;
 		return undefined;
 	});
@@ -2107,10 +2186,12 @@ export function registerExtensionRuntime(
 			return undefined;
 		}
 		const inline = state.pendingInline;
+		const inlineSummary = state.pendingInlineSummary;
 		state.pendingInline = undefined;
+		state.pendingInlineSummary = undefined;
 		if (inline && event.messageEntryId) {
 			return { entries: [{
-				type: "compaction", summary: NATIVE_COMPACTION_FALLBACK_SUMMARY,
+				type: "compaction", summary: inlineSummary || NATIVE_COMPACTION_FALLBACK_SUMMARY,
 				firstKeptEntryId: event.messageEntryId, details: inline,
 			}] };
 		}

@@ -7,6 +7,17 @@
  * budget logic from codex-rs `compact_remote_v2.rs`.
  */
 
+/** Pi's compaction summary frame, as Pi shows its own summary to the model (core/messages COMPACTION_SUMMARY_PREFIX). */
+export const PI_COMPACTION_SUMMARY_PREFIX = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
+
+/** Whether an input item is a Pi compaction summary as Pi sends it (a user item in Pi's summary frame). */
+export function isCheckpointSummaryItem(item: unknown): boolean {
+	if (!isRecord(item) || item.role !== "user") return false;
+	const { content } = item;
+	const first = typeof content === "string" ? content : Array.isArray(content) && isRecord(content[0]) ? content[0].text : undefined;
+	return typeof first === "string" && first.startsWith(PI_COMPACTION_SUMMARY_PREFIX);
+}
+
 /** Token budget for retained messages (matches codex-rs RETAINED_MESSAGE_TOKEN_BUDGET). */
 export const RETAINED_MESSAGE_TOKEN_BUDGET = 65_536;
 
@@ -140,6 +151,8 @@ export function buildRetainedMessages(
 	newestUserIndex?: number,
 	/** Filled with the input index of each returned item, in order. */
 	selectedIndices?: number[],
+	/** A new text summary replaces any earlier one: never retain a Pi summary item (the newest user item aside). */
+	dropSummaries = false,
 ): unknown[] {
 	let newestUser = newestUserIndex ?? -1;
 	if (newestUserIndex === undefined) {
@@ -150,6 +163,8 @@ export function buildRetainedMessages(
 	for (let i = 0; i < input.length; i++) {
 		let item = input[i];
 		if (!isRetainedItem(item)) continue;
+		// A previous checkpoint's text summary is carried by the new checkpoint's summary, not retained again.
+		if (dropSummaries && i !== newestUser && isCheckpointSummaryItem(item)) continue;
 
 		let tokens = estimateItemTokens(item);
 		// The per-item cap only keeps one large older message from crowding out the rest; the newest user

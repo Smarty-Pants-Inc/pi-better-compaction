@@ -147,6 +147,15 @@ export type NativeCompactionDetails = NativeCompactionIdentity & {
 	spills?: { toolCallId: string; timestamp: number; index: number }[];
 	/** Position in compactedWindow of the newest message the person wrote, carried to the next compaction. */
 	newestUserIndex?: number;
+	/**
+	 * Responses V2 only: whether Pi's own text summary of the compacted range sits in compactedWindow, just
+	 * before the opaque item (the provider's item need not carry every fact). Content-free: its size, its
+	 * position, or why there is none.
+	 */
+	textSummary?: boolean;
+	textSummaryChars?: number;
+	textSummaryIndex?: number;
+	textSummaryReason?: string;
 	strategy: CompactionStrategy;
 	compactedWindow: unknown[];
 	compactResponseId?: string;
@@ -285,6 +294,9 @@ export function isNativeCompactionDetails(value: unknown): value is NativeCompac
 		Array.isArray(value.compactedWindow) &&
 		(value.newestUserIndex === undefined || (Number.isSafeInteger(value.newestUserIndex) &&
 			(value.newestUserIndex as number) >= 0 && (value.newestUserIndex as number) < value.compactedWindow.length)) &&
+		(value.textSummary === undefined || typeof value.textSummary === "boolean") &&
+		(value.textSummaryIndex === undefined || (Number.isSafeInteger(value.textSummaryIndex) &&
+			(value.textSummaryIndex as number) >= 0 && (value.textSummaryIndex as number) < value.compactedWindow.length)) &&
 		value.compactedWindow.every(isCompactedWindowItem) &&
 		isNonEmptyString(value.createdAt) &&
 		(value.compactResponseId === undefined || isNonEmptyString(value.compactResponseId)) &&
