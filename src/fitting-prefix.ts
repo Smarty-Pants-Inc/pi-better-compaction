@@ -175,6 +175,14 @@ type Plan = {
 };
 
 /**
+ * The envelope a native compaction request is sized with: every field but its input (model,
+ * instructions and the session's cached request extras such as tool schemas), plus the trigger.
+ */
+export function requestFrame(request: Omit<NativeCompactionRequestBody, "input">): number {
+	return estimateInput({ ...request, input: [{ type: "compaction_trigger" }], stream: true, store: false });
+}
+
+/**
  * Boundaries are serializer offsets, not inferred runs of function_call items:
  * reasoning, commentary and every sibling in one assistant message are atomic.
  * The previous opaque checkpoint, if present, is a single indivisible prefix.
@@ -182,7 +190,7 @@ type Plan = {
 export async function compactFittingPrefix(plan: Plan) {
 	const { request, starts, model, ctx, limit } = plan;
 	const { input } = request;
-	const frame = estimateInput({ ...request, input: [{ type: "compaction_trigger" }], stream: true, store: false });
+	const frame = requestFrame(request);
 	const replayFrame = plan.replayFrame ?? frame;
 	const costs = [0];
 	for (const item of input) costs.push(costs.at(-1)! + estimateInput(item));
