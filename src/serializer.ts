@@ -309,6 +309,9 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 	}
 
 	let messageIndex = 0;
+	// A result takes its call's item type, so a call that could not be written as a custom call (no input
+	// to replay) is never paired with a custom output; a result whose call is outside this slice goes by name.
+	const callTypes = new Map<string, string>();
 	for (const message of transformedMessages) {
 		// An orphan from an interrupted turn and its compatibility stub are
 		// one completed group for splitting, just like a call with a result.
@@ -323,6 +326,11 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 
 		if (message.role === "assistant") {
 			const items = serializeAssistantMessage(model, message, messageIndex, options.matchLegacyThinking, options.grammarTools);
+			for (const item of items as Array<Record<string, unknown>>) {
+				if ((item.type === "function_call" || item.type === "custom_tool_call") && typeof item.call_id === "string") {
+					callTypes.set(item.call_id, item.type);
+				}
+			}
 			if (items.length > 0) {
 				input.push(...items);
 				messageIndex++;
@@ -331,7 +339,8 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 		}
 
 		if (message.role === "toolResult") {
-			input.push(serializeToolResultMessage(message, model, options.grammarTools));
+			const callType = callTypes.get((message.toolCallId ?? "").split("|")[0]!);
+			input.push(serializeToolResultMessage(message, model, options.grammarTools, callType));
 			messageIndex++;
 			continue;
 		}
@@ -591,8 +600,10 @@ function serializeToolResultMessage<TApi extends Api>(
 	message: ToolResultMessage,
 	model: Model<TApi>,
 	grammarTools?: GrammarTools,
+	callType?: string,
 ): ResponsesFunctionCallOutputItem | ResponsesCustomToolCallOutputItem {
-	const type = grammarTools?.names.has(message.toolName) ? "custom_tool_call_output" : "function_call_output";
+	const custom = callType ? callType === "custom_tool_call" : !!grammarTools?.names.has(message.toolName);
+	const type = custom ? "custom_tool_call_output" : "function_call_output";
 	const [callId] = (message.toolCallId ?? "").split("|");
 	const contentItems = normalizeToolResultContent(message.content);
 	const textOutput = contentItems

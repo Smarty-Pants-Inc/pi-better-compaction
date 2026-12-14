@@ -1548,7 +1548,9 @@ export function registerExtensionRuntime(
 			const spill = spills.find(s => s.toolCallId === message.toolCallId && s.timestamp === message.timestamp);
 			if (!spill) return message;
 			const item = compactedWindow[spill.index] as Record<string, unknown> | undefined;
-			if (item?.type !== "function_call_output" || item.call_id !== message.toolCallId.split("|")[0] ||
+			// A grammar tool's spilled result keeps its custom output type (smarty-dev#25624).
+			if ((item?.type !== "function_call_output" && item?.type !== "custom_tool_call_output") ||
+				item.call_id !== message.toolCallId.split("|")[0] ||
 				typeof item.output !== "string") return message;
 			return { ...message, content: [{ type: "text" as const, text: item.output }] };
 		}) };

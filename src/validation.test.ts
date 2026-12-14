@@ -1708,13 +1708,15 @@ test("an interrupted call and its serializer stub stay together in a fitting pre
 	expect(sent).toHaveLength(4);
 });
 
-test("pre-admission projects only the checkpoint's spilled tool result, leaving the source intact", async () => {
+// smarty-dev#25624 review (Astra on eac36828): a spilled grammar-tool output keeps its custom type and must
+// be restored at Pi's context admission exactly like a function output.
+test.each(["function_call_output", "custom_tool_call_output"])("pre-admission projects only the checkpoint's spilled tool result, leaving the source intact (%s)", async (outputType) => {
 	const { context } = await loadHookHarness();
 	const tool = createToolResultEntry("tool", "call_a|fc_a", "inspect", "original");
 	const output = "Full output saved to: result.jsonl";
 	const entry = createCompactionEntry({
 		id: "cp", firstKeptEntryId: "tool",
-		compactedWindow: [{ type: "function_call_output", call_id: "call_a", output }],
+		compactedWindow: [{ type: outputType, call_id: "call_a", output }],
 	});
 	entry.details!.strategy = NATIVE_COMPACTION_STRATEGY_V2;
 	entry.details!.spills = [{ toolCallId: "call_a|fc_a", timestamp: tool.message!.timestamp as number, index: 0 }];
@@ -1724,6 +1726,12 @@ test("pre-admission projects only the checkpoint's spilled tool result, leaving 
 	expect(result.messages[1]).toEqual({ ...tool.message, content: [{ type: "text", text: output }] });
 	expect(result.messages[2]).toEqual(other);
 	expect(tool.message!.content).toEqual([{ type: "text", text: "original" }]);
+	// Never-OK guard: a spill record pointing at any other item, or at another call, projects nothing.
+	for (const wrong of [{ type: "message", call_id: "call_a", output }, { type: outputType, call_id: "call_b", output }]) {
+		const stale = { ...entry, details: { ...entry.details!, compactedWindow: [wrong] } };
+		const kept = await context({ messages }, createContext({ branchEntries: [tool, stale] })) as { messages: unknown[] };
+		expect(kept.messages[1]).toEqual(tool.message);
+	}
 });
 
 test("V2 failure falls through to configured-model fallback", async () => {
@@ -2168,4 +2176,20 @@ test("pbc's stopped-reply projection equals the Paperclip driver's hook", () => 
 	const copy = () => structuredClone(messages);
 	expect(projectStoppedReplies(copy() as never)).toEqual(stoppedReplyProjection(copy() as never) as never);
 	expect(STOPPED_REPLY_TEXT).toBe("Stopped.");
+});
+
+// Review follow-up (Astra on eac36828): with only a tool declaration (no replayed input to identify the grammar
+// property) a call with several properties stays a function call, and its result must be a function output too.
+test("a grammar-tool call that cannot be written as a custom call is never paired with a custom output", () => {
+	const model = { ...defaultModel };
+	const call = createAssistantEntry("call", [createToolCallBlock("cm", "codemode", { code: "return 1;", note: "x" }, "fc_cm")], model, "toolUse");
+	const messages = [toReplayMessage(call), toReplayMessage(createToolResultEntry("r", "cm|fc_cm", "codemode", "1"))];
+	const grammarTools = grammarToolsFromPayload({ tools: [{ type: "custom", name: "codemode" }] });
+	const ours = serializeMessagesToResponsesInput(model as never, messages as never, { grammarTools }) as Array<Record<string, unknown>>;
+	expect(ours.map((item) => item.type)).toEqual(["function_call", "function_call_output"]);
+	const single = serializeMessagesToResponsesInput(model as never, [
+		toReplayMessage(createAssistantEntry("c2", [createToolCallBlock("c2", "codemode", { code: "return 2;" }, "ctc_c2")], model, "toolUse")),
+		toReplayMessage(createToolResultEntry("r2", "c2|ctc_c2", "codemode", "2")),
+	] as never, { grammarTools }) as Array<Record<string, unknown>>;
+	expect(single.map((item) => item.type)).toEqual(["custom_tool_call", "custom_tool_call_output"]);
 });
