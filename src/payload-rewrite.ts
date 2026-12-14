@@ -5,6 +5,7 @@ import type { ResponsesCompatibleRequestPayload } from "./runtime";
 import type { NativeCompactionEntry } from "./types";
 import {
 	compareResponsesInputParity,
+	hasStoppedReplies,
 	serializeMessagesToResponsesInput,
 	type ResponsesInputContentItem,
 	type ResponsesInputItem,
@@ -501,14 +502,17 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 	const compactionSummaryMessage = createCompactionSummaryAgentMessage(args.compactionEntry);
 	const history = [compactionSummaryMessage, ...preCompactionKeptMessages, ...postCompactionTailMessages];
 	const grammarTools = grammarToolNames(args.payload);
-	const projectHistory = (matchLegacyThinking = false) => {
+	const projectHistory = (matchLegacyThinking = false, stoppedReplies = false) => {
 		const sectionUpdates = edgePreamble ? undefined : new Map<number, ResponsesInputMessageItem>();
-		const input = serializeMessagesToResponsesInput(args.model, history, { sectionUpdates, matchLegacyThinking, grammarTools });
+		const input = serializeMessagesToResponsesInput(args.model, history, {
+			sectionUpdates, matchLegacyThinking, grammarTools, stoppedReplies,
+		});
 		const freshPreamble = edgePreamble ?? extractFreshAuthoritativePreamble(args.payload, sectionUpdates);
 		if (!freshPreamble) return undefined;
 		return {
 			freshPreamble,
 			matchLegacyThinking,
+			stoppedReplies,
 			originalPiReplayInput: [...freshPreamble.leadingInput, ...input, ...freshPreamble.trailingInput],
 		};
 	};
@@ -523,9 +527,19 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 		}
 	}
 	if (!projection) return { ok: false, reason: "unsupported-instructions" };
-	const { freshPreamble, originalPiReplayInput, matchLegacyThinking } = projection;
+	let originalIndices = alignPrunedInput(args.payload.input, projection.originalPiReplayInput);
+	// The Paperclip Pi driver shows aborted replies as "Stopped." replies (smarty-dev#25624). Try that
+	// projection only when the stock one does not align, and still require exact alignment.
+	if (!originalIndices && hasStoppedReplies(history)) {
+		const stopped = projectHistory(projection.matchLegacyThinking, true);
+		const indices = stopped && alignPrunedInput(args.payload.input, stopped.originalPiReplayInput);
+		if (indices) {
+			projection = stopped;
+			originalIndices = indices;
+		}
+	}
+	const { freshPreamble, originalPiReplayInput, matchLegacyThinking, stoppedReplies } = projection;
 
-	const originalIndices = alignPrunedInput(args.payload.input, originalPiReplayInput);
 	if (!originalIndices) {
 		const parity = compareResponsesInputParity(args.payload.input, originalPiReplayInput);
 		return {
@@ -544,6 +558,7 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 	const compactionSummaryCount = serializeMessagesToResponsesInput(args.model, [compactionSummaryMessage]).length;
 	const preCompactionKeptCount = serializeMessagesToResponsesInput(args.model, preCompactionKeptMessages, {
 		matchLegacyThinking,
+		stoppedReplies,
 	}).length;
 	const tailStartIndex = freshPreambleCount + compactionSummaryCount + preCompactionKeptCount;
 	const tailEndIndex = originalPiReplayInput.length - trailingPreambleCount;

@@ -144,6 +144,12 @@ export type SerializeResponsesMessagesOptions = {
 	 * custom_tool_call / custom_tool_call_output, not function calls (smarty-dev#25624).
 	 */
 	grammarTools?: ReadonlySet<string>;
+	/**
+	 * Parity comparison only: mirror the Paperclip Pi driver's stopped-reply context hook, which shows
+	 * each aborted reply as a "Stopped." assistant reply and drops its stopped-reply notes
+	 * (paperclip-pi-driver src/drivers/pi/environment.ts STOPPED_REPLY_EXTENSION; smarty-dev#25624).
+	 */
+	stoppedReplies?: boolean;
 };
 
 export type ResponsesParityReport = {
@@ -207,7 +213,7 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 	messages: AgentMessage[],
 	options: SerializeResponsesMessagesOptions = {},
 ): ResponsesInputItem[] {
-	const llmMessages = convertToLlm(messages);
+	const llmMessages = convertToLlm(options.stoppedReplies ? projectStoppedReplies(messages) : messages);
 	const transformedMessages = transformMessagesForResponses(llmMessages, !!options.messageStarts);
 	const input: ResponsesInputItem[] = [];
 
@@ -258,6 +264,32 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
 
 	options.messageStarts?.delete(input.length); // A skipped final message emitted no items.
 	return input;
+}
+
+const STOPPED_REPLY_NOTE = "paperclip-stopped-reply";
+
+/** True when `messages` hold something the stopped-reply hook changes. */
+export function hasStoppedReplies(messages: readonly AgentMessage[]): boolean {
+	return messages.some((message) => isAbortedReply(message) || isStoppedReplyNote(message));
+}
+
+function isAbortedReply(message: AgentMessage): message is AssistantMessage {
+	return message.role === "assistant" && (message as AssistantMessage).stopReason === "aborted";
+}
+
+function isStoppedReplyNote(message: AgentMessage): boolean {
+	return (message as { role?: string }).role === "custom" &&
+		(message as { customType?: string }).customType === STOPPED_REPLY_NOTE;
+}
+
+/** The same projection as the driver's hook, on copies: the session's own messages stay unchanged. */
+function projectStoppedReplies(messages: AgentMessage[]): AgentMessage[] {
+	return messages.filter((message) => !isStoppedReplyNote(message)).map((message) => {
+		if (!isAbortedReply(message)) return message;
+		const shown = message.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("").trim();
+		const { errorMessage: _errorMessage, ...rest } = message;
+		return { ...rest, content: [{ type: "text", text: shown ? `${shown}\n\nStopped.` : "Stopped." }], stopReason: "stop" } as AssistantMessage;
+	});
 }
 
 export function createResponsesInputParitySignature(input: readonly unknown[]): string[] {

@@ -1934,3 +1934,65 @@ test.each([false, true])("native replay keeps a kept grammar-tool call (custom_t
 	expect(await beforeProviderRequest({ payload: next }, ctx)).toEqual({ ...next, input: [next.input[0], ...window, ...next.input.slice(-1)] });
 	expect(aborted).toBe(false);
 });
+
+// smarty-dev#25624: Paperclip's Pi driver installs a context hook (paperclip-pi-driver
+// src/drivers/pi/environment.ts STOPPED_REPLY_EXTENSION) that shows every aborted reply to the
+// model as a "Stopped." assistant reply and drops its stopped-reply notes. A session poisoned by
+// the grammar-tool mismatch (or a Stop after a checkpoint) keeps such aborted replies; replay
+// must still align with what Pi actually sends.
+const stoppedReplyProjection = (messages: Array<Record<string, any>>) => messages
+	.filter((m) => !(m.role === "custom" && m.customType === "paperclip-stopped-reply"))
+	.map((m) => {
+		if (m.role !== "assistant" || m.stopReason !== "aborted") return m;
+		const shown = (m.content ?? []).filter((b: any) => b.type === "text").map((b: any) => b.text).join("").trim();
+		const { errorMessage: _dropped, ...rest } = m;
+		return { ...rest, content: [{ type: "text", text: shown ? `${shown}\n\nStopped.` : "Stopped." }], stopReason: "stop" };
+	});
+
+test.each([false, true])("a session with aborted replies after a grammar-tool checkpoint replays as Paperclip shows it (partial %p)", async (partial) => {
+	const model = { ...defaultModel, compat: { supportsMidConvoSystemMessages: true } };
+	const window = [{ type: "compaction", encrypted_content: "current window" }];
+	const page = createUserEntry("page3", "PAGE 3 text.");
+	const call = createAssistantEntry("call", [
+		createToolCallBlock("call_cm", "codemode", { code: "return paperclip.complete();" }, "ctc_cm"),
+	], model, "toolUse");
+	const result = createToolResultEntry("result", "call_cm|ctc_cm", "codemode", "Completion report accepted.");
+	const checkpoint = {
+		...createCompactionEntry({ id: "checkpoint", firstKeptEntryId: page.id, compactedWindow: window }),
+		systemMessage: { role: "system", content: "", sections: { skills: "<skills>original</skills>" }, timestamp: 1 },
+	};
+	checkpoint.details!.strategy = NATIVE_COMPACTION_STRATEGY_V2;
+	// What the live fault left (TES-4 #31, #33, #34): empty aborted replies, then a new question.
+	const aborted = (id: string) => createAssistantEntry(id, partial ? [createTextBlock("Half an answer")] : [], model, "aborted");
+	const branch = [
+		createUserEntry("page2", "PAGE 2 text."), createAssistantEntry("answer2", [createTextBlock("PAGE 2 RECEIVED", "final_answer")]),
+		page, call, result, checkpoint, aborted("aborted1"),
+		createUserEntry("followup", "Reply with exactly: FOLLOWUP OK"), aborted("aborted2"),
+		createUserEntry("again", "Reply with exactly: FOLLOWUP OK"),
+	];
+	const codemode = { type: "custom", name: "codemode", description: "Run code", format: { type: "grammar", syntax: "lark", definition: "start: /.+/" } };
+	const request = (project: boolean) => {
+		const projection = buildSessionContext(
+			branch.map((entry, i) => ({ ...entry, parentId: branch[i - 1]?.id ?? null })) as never,
+		);
+		const messages = project ? stoppedReplyProjection(projection.messages as never) : projection.messages;
+		const input = convertResponsesMessages(model as never, { messages: convertToLlm(messages as never) } as never,
+			new Set([model.provider]), { ...model.compat, grammarToolInputProperties: new Map([["codemode", "code"]]) } as never);
+		return { model: model.id, tools: [codemode], input };
+	};
+	const { beforeProviderRequest } = await loadHookHarness();
+	let aborted_ = false;
+	const ctx = { ...createContext({ model, branchEntries: branch }), abort: () => { aborted_ = true; } };
+	const payload = request(true);
+	expect(JSON.stringify(payload.input)).toContain("Stopped.");
+	const wire = await beforeProviderRequest({ payload }, ctx) as any;
+	expect(aborted_).toBe(false);
+	const tail = payload.input.slice(payload.input.findIndex((item: any) => JSON.stringify(item).includes("Stopped.")));
+	expect(wire).toEqual({ ...payload, input: [payload.input[0], ...window, ...tail] });
+	// Never-OK guard: a "Stopped." reply the session does not hold is altered history, not a projection.
+	const forged = request(true);
+	forged.input.splice(forged.input.length - 1, 0, { type: "message", role: "assistant", status: "completed", id: "msg_forged",
+		content: [{ type: "output_text", text: "Stopped.", annotations: [] }] } as never);
+	expect(await beforeProviderRequest({ payload: forged }, ctx)).toEqual({ ...forged, input: [] });
+	expect(aborted_).toBe(true);
+});
