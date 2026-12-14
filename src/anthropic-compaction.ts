@@ -11,6 +11,7 @@ import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core"
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { convertToLlm, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { resolveLatestNativeCompactionEntry } from "./details-store";
+import { isRouteTag, isRouteTagLike } from "./route-binding";
 import {
 	ANTHROPIC_COMPACTION_STRATEGY,
 	type NativeCompactionEntry,
@@ -67,27 +68,42 @@ function withCompactionBeta(betas: unknown): string[] {
 	return list.includes(ANTHROPIC_COMPACTION_BETA) ? list : [...list, ANTHROPIC_COMPACTION_BETA];
 }
 
-function messageText(message: Record<string, unknown>): string {
-	const { content } = message;
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	return content
-		.map((block) => (isRecord(block) && block.type === "text" && typeof block.text === "string" ? block.text : ""))
-		.join("\n");
+/** Pi's framing of a compaction summary (coding-agent `core/messages.ts`). */
+export const COMPACTION_SUMMARY_PREFIX =
+	"The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
+export const COMPACTION_SUMMARY_SUFFIX = "\n</summary>";
+
+/** Anthropic's provider-origin message id, validated raw (never trimmed first). */
+export const ANTHROPIC_MESSAGE_ID = /^msg_[A-Za-z0-9_-]{1,124}$/;
+
+/**
+ * The parts of messages[0] after Pi's exact summary text, or undefined when its
+ * first text part is not exactly that summary (a substring or a prefixed copy is
+ * not the summary).
+ */
+function partsAfterSummary(first: Record<string, unknown>, summary: string): unknown[] | undefined {
+	const expected = COMPACTION_SUMMARY_PREFIX + summary + COMPACTION_SUMMARY_SUFFIX;
+	const { content } = first;
+	if (typeof content === "string") return content === expected ? [] : undefined;
+	if (!Array.isArray(content)) return undefined;
+	const head = content[0];
+	return isRecord(head) && head.type === "text" && head.text === expected ? content.slice(1) : undefined;
 }
 
 /**
  * Replace Pi's compaction summary (always messages[0] after a compaction) with the
- * signed block. Returns undefined when messages[0] is not that summary, so the
- * caller keeps Pi's own payload.
+ * signed block. Returns undefined when messages[0] does not start with exactly that
+ * summary, so the caller keeps Pi's own payload. The block is sent as stored; any
+ * further parts of messages[0] stay, in order, right after it.
  */
 export function replaceSummaryWithBlock(
 	payload: AnthropicMessagesPayload,
 	summary: string,
 	block: AnthropicCompactionBlock,
 ): AnthropicMessagesPayload | undefined {
-	const first = payload.messages[0];
-	if (!isRecord(first) || first.role !== "user" || !messageText(first).includes(summary.trim())) {
+	const first: unknown = payload.messages[0];
+	const rest = isRecord(first) && first.role === "user" ? partsAfterSummary(first, summary) : undefined;
+	if (!rest) {
 		return undefined;
 	}
 
@@ -97,25 +113,40 @@ export function replaceSummaryWithBlock(
 		// ponytail: assistant role, because CLIProxyAPI prepends text to the first user
 		// message and Anthropic requires the block at content index 0. The beta accepts
 		// either role; the gateway's own replay uses assistant too.
-		messages: [{ role: "assistant", content: [structuredClone(block)] }, ...payload.messages.slice(1)],
+		messages: [
+			{ role: "assistant", content: [structuredClone(block)] },
+			...(rest.length > 0 ? [{ ...(first as Record<string, unknown>), content: rest }] : []),
+			...payload.messages.slice(1),
+		],
 	};
+}
+
+/** True when the payload's betas carry the compaction beta. */
+export function hasCompactionBeta(payload: Record<string, unknown>): boolean {
+	return Array.isArray(payload.betas) && payload.betas.includes(ANTHROPIC_COMPACTION_BETA);
 }
 
 /** Turn Pi's serialized request into an on-demand summary request. */
 export function buildCompactionPayload(
 	payload: unknown,
-	options: { priorReplay?: AnthropicReplay; instructions?: string; tools?: unknown[]; omitThinking?: boolean },
+	options: {
+		priorReplay?: AnthropicReplay;
+		instructions?: string;
+		tools?: unknown[];
+		omitThinking?: boolean;
+		/** Told whether the prior block replaced Pi's summary in this request. */
+		onPriorReplay?: (inserted: boolean) => void;
+	},
 ): AnthropicMessagesPayload | undefined {
 	if (!isAnthropicMessagesPayload(payload)) {
 		return undefined;
 	}
 
 	// Without a usable prior block, Pi's text summary stays as ordinary input.
-	const next: AnthropicMessagesPayload =
-		(options.priorReplay &&
-			replaceSummaryWithBlock(payload, options.priorReplay.entry.summary, options.priorReplay.block)) || {
-			...payload,
-		};
+	const replaced = options.priorReplay &&
+		replaceSummaryWithBlock(payload, options.priorReplay.entry.summary, options.priorReplay.block);
+	if (options.priorReplay) options.onPriorReplay?.(!!replaced);
+	const next: AnthropicMessagesPayload = replaced || { ...payload };
 	const instructions = options.instructions?.trim();
 	next.compaction = { type: "summarize", ...(instructions ? { instructions } : {}) };
 	next.betas = withCompactionBeta(next.betas);
@@ -261,27 +292,138 @@ export function resolveAnthropicReplay(
 	branchEntries: readonly SessionEntry[],
 	identity: NativeCompactionIdentity,
 ): AnthropicReplay | undefined {
+	const resolution = resolveAnthropicReplayDecision(branchEntries, identity);
+	return resolution.ok ? resolution.replay : undefined;
+}
+
+/** Why the latest checkpoint's block is not replayed. Content-free. */
+export type AnthropicReplayDeclineReason =
+	| "no-checkpoint"
+	| "plain-checkpoint"
+	| "other-strategy"
+	| "model-mismatch"
+	| "legacy"
+	| "tag-mismatch"
+	| "invalid-tag"
+	| "unbound-tag"
+	| "url-mismatch"
+	| "invalid-block"
+	| "summary-mismatch"
+	| "rejected";
+
+export type AnthropicReplayResolution =
+	| { ok: true; replay: AnthropicReplay }
+	| { ok: false; reason: AnthropicReplayDeclineReason; candidate?: AnthropicCompactionBlock; entryId?: string };
+
+function routeMismatchReason(stored: string, live: string): AnthropicReplayDeclineReason {
+	if (isRouteTagLike(stored) && !isRouteTag(stored)) return "invalid-tag";
+	if (isRouteTag(stored) && isRouteTag(live)) return "tag-mismatch";
+	if (isRouteTag(live)) return "legacy";
+	if (isRouteTag(stored)) return "unbound-tag";
+	return "url-mismatch";
+}
+
+/**
+ * Resolve the latest compaction against the live identity, with the reason when
+ * its block must not be replayed. Only the latest compaction counts: an older
+ * matching block never replaces a newer summary.
+ */
+export function resolveAnthropicReplayDecision(
+	branchEntries: readonly SessionEntry[],
+	identity: NativeCompactionIdentity,
+): AnthropicReplayResolution {
 	const latest = resolveLatestNativeCompactionEntry(branchEntries, identity);
-	if (!latest.ok || latest.entry.details.strategy !== ANTHROPIC_COMPACTION_STRATEGY) {
-		return undefined;
+	if (!latest.ok) {
+		if (latest.reason === "no-compaction") return { ok: false, reason: "no-checkpoint" };
+		if (latest.reason === "latest-compaction-not-native") {
+			return { ok: false, reason: "plain-checkpoint", entryId: latest.latestCompaction?.id };
+		}
+		const entry = latest.latestCompaction as NativeCompactionEntry;
+		const details = entry.details;
+		const candidate = details.strategy === ANTHROPIC_COMPACTION_STRATEGY &&
+			isAnthropicCompactionBlock(details.compactedWindow[0]) ? details.compactedWindow[0] : undefined;
+		if (details.strategy !== ANTHROPIC_COMPACTION_STRATEGY) return { ok: false, reason: "other-strategy", entryId: entry.id };
+		const reason = details.provider !== identity.provider || details.api !== identity.api || details.model !== identity.model
+			? "model-mismatch"
+			: routeMismatchReason(details.baseUrl, identity.baseUrl);
+		return { ok: false, reason, candidate, entryId: entry.id };
+	}
+	const entry = latest.entry;
+	if (entry.details.strategy !== ANTHROPIC_COMPACTION_STRATEGY) {
+		return { ok: false, reason: "other-strategy", entryId: entry.id };
 	}
 
-	const window = latest.entry.details.compactedWindow;
+	const window = entry.details.compactedWindow;
 	const block = window[0];
 	if (window.length !== 1 || !isAnthropicCompactionBlock(block)) {
-		return undefined;
+		return { ok: false, reason: "invalid-block", entryId: entry.id };
+	}
+	// Pi frames exactly the entry summary; it must be the block's own text.
+	if (entry.summary !== block.content.trim()) {
+		return { ok: false, reason: "summary-mismatch", candidate: block, entryId: entry.id };
 	}
 
 	const rejected = branchEntries
 		.slice(latest.index + 1)
 		.some(
-			(entry) =>
-				entry.type === "custom" &&
-				entry.customType === ANTHROPIC_BLOCK_REJECTED_ENTRY &&
-				isRecord(entry.data) &&
-				entry.data.compactionEntryId === latest.entry.id,
+			(candidate) =>
+				candidate.type === "custom" &&
+				candidate.customType === ANTHROPIC_BLOCK_REJECTED_ENTRY &&
+				isRecord(candidate.data) &&
+				candidate.data.compactionEntryId === entry.id,
 		);
-	return rejected ? undefined : { entry: latest.entry, block };
+	return rejected
+		? { ok: false, reason: "rejected", candidate: block, entryId: entry.id }
+		: { ok: true, replay: { entry, block } };
+}
+
+// ── Cold tool declarations ──────────────────────────────────────────────
+
+/**
+ * Session entry holding the tool declarations of the latest live Anthropic
+ * request, with what they were projected from. A cold compaction (no live
+ * request since this process started) reuses them only while the active tools,
+ * in order, and every registered tool definition are unchanged, so Pi would
+ * project the same declarations (order, overridden descriptions, hidden ones).
+ */
+export const ANTHROPIC_TOOLS_ENTRY = "pi-better-compaction.anthropic-tools";
+
+export type AnthropicToolsSnapshot = {
+	v: 1;
+	model: string;
+	/** Active tool names, in Pi's order, when the request was made. */
+	active: string[];
+	/** SHA-256 over every registered tool definition (without source paths). */
+	registry: string;
+	/** The request's `tools`, exactly as sent. */
+	tools: unknown[];
+};
+
+export function isAnthropicToolsSnapshot(value: unknown): value is AnthropicToolsSnapshot {
+	return isRecord(value) && value.v === 1 && typeof value.model === "string" &&
+		Array.isArray(value.active) && value.active.every((name) => typeof name === "string") &&
+		typeof value.registry === "string" && /^[0-9a-f]{64}$/.test(value.registry) && Array.isArray(value.tools);
+}
+
+/** The latest tools snapshot on the branch, if any. */
+export function findLatestToolsSnapshot(branchEntries: readonly SessionEntry[]): AnthropicToolsSnapshot | undefined {
+	for (let index = branchEntries.length - 1; index >= 0; index--) {
+		const entry = branchEntries[index];
+		if (entry?.type === "custom" && entry.customType === ANTHROPIC_TOOLS_ENTRY) {
+			return isAnthropicToolsSnapshot(entry.data) ? entry.data : undefined;
+		}
+	}
+	return undefined;
+}
+
+/** True when Pi messages hold a tool call or a tool result, which Anthropic reads only with declarations. */
+export function hasToolHistory(messages: readonly AgentMessage[]): boolean {
+	return messages.some((message) => {
+		const record = message as unknown as Record<string, unknown>;
+		if (record.role === "toolResult") return true;
+		return record.role === "assistant" && Array.isArray(record.content) &&
+			record.content.some((part) => isRecord(part) && part.type === "toolCall");
+	});
 }
 
 // ── Summary request ─────────────────────────────────────────────────────
@@ -305,6 +447,8 @@ export type ExecuteAnthropicCompactionOptions = {
 	reasoning?: ThinkingLevel;
 	sessionId?: string;
 	signal?: AbortSignal;
+	/** Told, per request, whether priorReplay's block replaced Pi's summary. */
+	onPriorReplay?: (inserted: boolean) => void;
 	/** Injectable for tests. */
 	complete?: CompleteSimple;
 };

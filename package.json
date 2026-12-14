@@ -46,6 +46,7 @@
     "src/payload-rewrite.ts",
     "src/request-context-cache.ts",
     "src/retained-messages.ts",
+    "src/route-binding.ts",
     "src/runtime.ts",
     "src/serializer.ts",
     "src/shared-headers.ts",

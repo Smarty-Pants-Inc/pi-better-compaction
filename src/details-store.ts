@@ -1,4 +1,5 @@
 import type { CompactionEntry, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { isRouteTag, isRouteTagLike } from "./route-binding";
 import {
 	isNativeCompactionDetails,
 	isNativeCompactionEntry,
@@ -31,6 +32,11 @@ export type LatestNativeCompactionResolution =
 function entryMatches(entry: NativeCompactionEntry, match: NativeCompactionEntryMatch): boolean {
 	const details = entry.details;
 	if (!details) {
+		return false;
+	}
+	// A route-tag namespace value that is not a well-formed tag never matches, on either side.
+	if ((isRouteTagLike(details.baseUrl) && !isRouteTag(details.baseUrl)) ||
+		(isRouteTagLike(match.baseUrl) && !isRouteTag(match.baseUrl))) {
 		return false;
 	}
 
