@@ -1,5 +1,7 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { registerExtensionRuntime } from "./extension-runtime";
+import { cloneMessages, testEvents } from "../test/credential-guard-events";
+import { MASK_MESSAGES_EVENT } from "./credential-guard";
 import { clearRequestContextCache } from "./request-context-cache";
 import {
 	createResponsesInputParitySignature,
@@ -55,6 +57,8 @@ type HookHarnessOptions = {
 	config?: Partial<ExtensionConfig>;
 	nativeFallbackResult?: Record<string, unknown>;
 	anthropicCompactResult?: Record<string, unknown>;
+	/** Masking hook answering the credential-guard event; null leaves the event unanswered. */
+	mask?: ((messages: unknown[]) => unknown[]) | null;
 };
 
 const defaultModel: TestModel = {
@@ -300,7 +304,9 @@ async function loadHookHarness(options: HookHarnessOptions = {}): Promise<{
 	v2CompactCalls: Array<Record<string, unknown>>;
 	fallbackCalls: Array<Record<string, unknown>>;
 	anthropicCalls: Array<Record<string, unknown>>;
+	events: ReturnType<typeof testEvents>;
 }> {
+	const events = testEvents(options.mask === null ? undefined : (options.mask ?? cloneMessages));
 	const anthropicCalls: Array<Record<string, unknown>> = [];
 	const compactCalls: Array<Record<string, unknown>> = [];
 	const v2CompactCalls: Array<Record<string, unknown>> = [];
@@ -312,6 +318,7 @@ async function loadHookHarness(options: HookHarnessOptions = {}): Promise<{
 			on: (eventName: string, handler: HookHandler) => {
 				handlers.set(eventName, handler);
 			},
+			events,
 		} as never,
 		{
 			loadExtensionConfig: () => ({
@@ -373,6 +380,7 @@ async function loadHookHarness(options: HookHarnessOptions = {}): Promise<{
 		v2CompactCalls,
 		fallbackCalls,
 		anthropicCalls,
+		events,
 	};
 }
 
@@ -1397,4 +1405,171 @@ test("Copilot persists resolved OAuth identity and replays compatible signed his
 	expect(nextRequest.input).toContainEqual({ type: "compaction", encrypted_content: "test-opaque-state" });
 	expect(JSON.stringify(nextRequest.input.at(-1))).toContain("Pi keeps this recent message.");
 	expect(JSON.stringify(nextRequest.input)).not.toContain("Also retain this new tail");
+});
+
+describe("credential guard: compaction requests are built from masked clones", () => {
+	const RAW = "RAW-MARKER-123";
+	const maskRaw = (messages: unknown[]) =>
+		messages.map((message) => JSON.parse(JSON.stringify(message).replaceAll(RAW, "[withheld]")));
+	const anthropicModel = {
+		provider: "anthropic",
+		api: "anthropic-messages",
+		id: "claude-fable-5",
+		baseUrl: "https://api.anthropic.com",
+		input: ["text"],
+		reasoning: true,
+	};
+	const anthropicBlock = { type: "compaction", content: "summary", encrypted_content: "sig" };
+
+	function pasteEvent(model: TestModel) {
+		const pasted = createUserEntry("pasted_user", `Sign in with https://example.test/cb?code=${RAW}`);
+		const answer = createAssistantEntry("pasted_answer", [createTextBlock("Noted.", "final_answer", "msg_noted")], model);
+		const keptUser = createUserEntry("kept_after_paste", "Recent question.");
+		const branchEntries = [pasted, answer, keptUser];
+		return {
+			branchEntries,
+			// The preparation still holds the original text: no earlier handler masked it.
+			event: {
+				signal: new AbortController().signal,
+				customInstructions: undefined,
+				preparation: {
+					tokensBefore: 384,
+					firstKeptEntryId: keptUser.id,
+					previousSummary: undefined,
+					messagesToSummarize: [toReplayMessage(pasted), toReplayMessage(answer)],
+					turnPrefixMessages: [],
+				},
+			},
+		};
+	}
+
+	for (const compactionVersion of ["v1", "v2"] as const) {
+		test(`${compactionVersion}: the request carries the masking hook's clones, never the original`, async () => {
+			const { sessionBeforeCompact, compactCalls, v2CompactCalls, events } = await loadHookHarness({
+				config: { compactionVersion },
+				mask: maskRaw,
+				v2CompactResult: { ok: true, compactionItem: { type: "compaction", encrypted_content: "opaque" } },
+			});
+			const model = { ...defaultModel };
+			const { event, branchEntries } = pasteEvent(model);
+			await sessionBeforeCompact(event, createContext({ branchEntries, model }));
+
+			const request = (compactionVersion === "v1" ? compactCalls : v2CompactCalls)[0]?.request as { input: unknown[] };
+			expect(JSON.stringify(request.input)).toContain("Sign in with https://example.test/cb?code=[withheld]");
+			expect(JSON.stringify(request.input)).not.toContain(RAW);
+			expect(events.emitted).toHaveLength(1);
+			expect(events.emitted[0]!.channel).toBe(MASK_MESSAGES_EVENT);
+			const emitted = events.emitted[0]!.data as { v: number; sessionId: string; messages: unknown[]; result: unknown[] };
+			expect(emitted.v).toBe(1);
+			expect(emitted.sessionId).toBe("session-validation");
+			expect(emitted.messages).toHaveLength(2);
+			expect(emitted.result).toHaveLength(2);
+		});
+
+		test(`${compactionVersion}: no answer to the masking event sends nothing and leaves compaction to Pi`, async () => {
+			const { sessionBeforeCompact, compactCalls, v2CompactCalls, fallbackCalls, anthropicCalls, events } = await loadHookHarness({
+				config: { compactionVersion, compactionModel: "google/gemini-2.5-flash" },
+				mask: null,
+				v2CompactResult: { ok: true, compactionItem: { type: "compaction", encrypted_content: "opaque" } },
+			});
+			const model = { ...defaultModel };
+			const { event, branchEntries } = pasteEvent(model);
+			const result = await sessionBeforeCompact(event, createContext({ branchEntries, model }));
+
+			expect(result).toBeUndefined();
+			expect(compactCalls).toHaveLength(0);
+			expect(v2CompactCalls).toHaveLength(0);
+			expect(anthropicCalls).toHaveLength(0);
+			expect(fallbackCalls).toHaveLength(0);
+			expect(events.emitted).toHaveLength(1);
+		});
+	}
+
+	test("a masking answer of the wrong shape counts as no answer", async () => {
+		for (const bad of [
+			() => [],
+			(messages: unknown[]) => messages.map(() => "text"),
+			(messages: unknown[]) => messages.map(() => ({ role: "assistant" })),
+		]) {
+			const { sessionBeforeCompact, compactCalls, v2CompactCalls } = await loadHookHarness({ mask: bad });
+			const model = { ...defaultModel };
+			const { event, branchEntries } = pasteEvent(model);
+			expect(await sessionBeforeCompact(event, createContext({ branchEntries, model }))).toBeUndefined();
+			expect(compactCalls).toHaveLength(0);
+			expect(v2CompactCalls).toHaveLength(0);
+		}
+	});
+
+	test("a throwing masking hook counts as no answer", async () => {
+		const { sessionBeforeCompact, compactCalls, v2CompactCalls } = await loadHookHarness({
+			mask: () => {
+				throw new Error("guard failed");
+			},
+		});
+		const model = { ...defaultModel };
+		const { event, branchEntries } = pasteEvent(model);
+		expect(await sessionBeforeCompact(event, createContext({ branchEntries, model }))).toBeUndefined();
+		expect(compactCalls.length + v2CompactCalls.length).toBe(0);
+	});
+
+	test("anthropic: the request carries the masking hook's clones, never the original", async () => {
+		const { sessionBeforeCompact, anthropicCalls } = await loadHookHarness({
+			mask: maskRaw,
+			anthropicCompactResult: { ok: true, block: anthropicBlock, messageId: "msg_1" },
+		});
+		const { event, branchEntries } = pasteEvent(anthropicModel as never);
+		await sessionBeforeCompact(event, createContext({ branchEntries, model: anthropicModel as never }));
+
+		expect(anthropicCalls).toHaveLength(1);
+		const sent = JSON.stringify(anthropicCalls[0]!.messages);
+		expect(sent).toContain("code=[withheld]");
+		expect(sent).not.toContain(RAW);
+	});
+
+	test("anthropic: no answer to the masking event sends nothing and leaves compaction to Pi", async () => {
+		const { sessionBeforeCompact, anthropicCalls, fallbackCalls, compactCalls } = await loadHookHarness({
+			mask: null,
+			config: { compactionModel: "google/gemini-2.5-flash" },
+			anthropicCompactResult: { ok: true, block: anthropicBlock, messageId: "msg_1" },
+		});
+		const { event, branchEntries } = pasteEvent(anthropicModel as never);
+		const result = await sessionBeforeCompact(event, createContext({ branchEntries, model: anthropicModel as never }));
+
+		expect(result).toBeUndefined();
+		expect(anthropicCalls).toHaveLength(0);
+		expect(compactCalls).toHaveLength(0);
+		expect(fallbackCalls).toHaveLength(0);
+	});
+
+	test("the configured compaction model gets the masked preparation, or nothing", async () => {
+		const fallbackResult = { summary: "s", firstKeptEntryId: "kept_after_paste", tokensBefore: 384, details: {} };
+		const answers = {
+			ok: true as const,
+			result: fallbackResult,
+			model: { provider: "google", id: "gemini-2.5-flash" },
+		};
+		const withHook = await loadHookHarness({
+			mask: maskRaw,
+			nativeFallbackResult: answers,
+			config: { compactionModel: "google/gemini-2.5-flash" },
+		});
+		const { event, branchEntries } = pasteEvent(anthropicModel as never);
+		// The Anthropic path is unavailable here, so the configured-model fallback runs.
+		await withHook.sessionBeforeCompact(event, createContext({ branchEntries, model: { ...anthropicModel, api: "other-api" } as never }));
+		expect(withHook.fallbackCalls).toHaveLength(1);
+		const maskPreparation = withHook.fallbackCalls[0]!.maskPreparation as (p: unknown) => { messagesToSummarize: unknown[] };
+		const masked = maskPreparation(event.preparation);
+		expect(JSON.stringify(masked)).not.toContain(RAW);
+		expect(masked.messagesToSummarize).toHaveLength(2);
+
+		const withoutHook = await loadHookHarness({
+			mask: null,
+			nativeFallbackResult: { ok: false, reason: "credential-guard-unavailable", modelSpec: "google/gemini-2.5-flash" },
+			config: { compactionModel: "google/gemini-2.5-flash" },
+		});
+		const unmasked = withoutHook.fallbackCalls;
+		const result = await withoutHook.sessionBeforeCompact(event, createContext({ branchEntries, model: { ...anthropicModel, api: "other-api" } as never }));
+		expect(result).toBeUndefined();
+		expect((unmasked[0]!.maskPreparation as (p: unknown) => unknown)(event.preparation)).toBeUndefined();
+	});
 });

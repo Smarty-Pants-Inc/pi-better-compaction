@@ -119,6 +119,20 @@ pi 触发压缩时（`session_before_compact`）：
 
 判断依据是 API 类型而非提供商——任何使用 Responses API 协议的 OpenAI 兼容代理都会触发原生压缩尝试。如果端点不支持，请求失败后自动回退。
 
+## 掩码钩子
+
+在向模型提供商发送对话消息进行压缩之前（OpenAI Responses 的 V1 与 V2 请求、Anthropic 请求，以及配置的 `compactionModel`），本扩展会先把消息交给其他扩展可以提供的掩码钩子：在 `pi.events` 上发出 `smarty:credential-guard:mask:v1` 事件，数据为：
+
+```ts
+{ v: 1, sessionId: string | undefined, messages: AgentMessage[], result: null }
+```
+
+监听方同步处理该事件，并把 `result` 设置为掩码后的克隆数组，数量和顺序与 `messages` 一致（`role` 相同）。提供商请求只使用 `result`，从不使用原始 `messages`。
+
+如果发出事件后 `result` 仍为 `null`（没有监听方、监听方未应答、监听方抛出异常，或应答格式不正确），扩展不发送任何内容：直接从 `session_before_compact` 返回而不处理，由 Pi 执行自身的压缩。因此没有监听方时，OpenAI 与 Anthropic 的原生压缩以及 `compactionModel` 路径均不启用。
+
+事件名是 `src/credential-guard.ts` 中导出的常量 `MASK_MESSAGES_EVENT`。
+
 ## 调试
 
 启用调试文件输出：

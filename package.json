@@ -37,6 +37,7 @@
     "src/compact-client.ts",
     "src/compact-client-v2.ts",
     "src/compaction-affinity.ts",
+    "src/credential-guard.ts",
     "src/config.ts",
     "src/debug.ts",
     "src/details-store.ts",

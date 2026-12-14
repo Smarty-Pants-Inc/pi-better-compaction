@@ -345,3 +345,42 @@ describe("runNativeFallbackCompaction", () => {
 		expect(compactCalls[0]![3]).toEqual({ "x-keep": "yes", "x-also-keep": "ok" });
 	});
 });
+
+describe("runNativeFallbackCompaction credential guard", () => {
+	const models = [{ provider: "google", id: "gemini-2.5-flash" }];
+	const compactResult = { summary: "summary", firstKeptEntryId: "entry-keep", tokensBefore: 1, details: {} };
+
+	test("the compaction model gets the masked preparation, not the original", async () => {
+		const seen: unknown[] = [];
+		const event = createEvent() as { preparation: Record<string, unknown> };
+		const masked = { ...event.preparation, messagesToSummarize: [{ role: "user", content: "masked" }] };
+		const result = await runNativeFallbackCompaction({
+			ctx: createCtx({ registryModels: models }),
+			event: event as never,
+			config: createConfig({ compactionModel: "google/gemini-2.5-flash" }),
+			compactFn: (async (preparation: unknown) => {
+				seen.push(preparation);
+				return compactResult;
+			}) as never,
+			maskPreparation: () => masked as never,
+		});
+		expect(result.ok).toBe(true);
+		expect(seen).toEqual([masked]);
+	});
+
+	test("without a masking answer nothing is sent", async () => {
+		let calls = 0;
+		const result = await runNativeFallbackCompaction({
+			ctx: createCtx({ registryModels: models }),
+			event: createEvent(),
+			config: createConfig({ compactionModel: "google/gemini-2.5-flash" }),
+			compactFn: (async () => {
+				calls++;
+				return compactResult;
+			}) as never,
+			maskPreparation: () => undefined,
+		});
+		expect(result).toEqual({ ok: false, reason: "credential-guard-unavailable", modelSpec: "google/gemini-2.5-flash" });
+		expect(calls).toBe(0);
+	});
+});

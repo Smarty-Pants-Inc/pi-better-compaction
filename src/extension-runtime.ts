@@ -21,6 +21,7 @@ import {
 	resolveAnthropicReplay,
 } from "./anthropic-compaction";
 import { executeNativeCompaction } from "./compact-client";
+import { MASK_MESSAGES_EVENT, requestMaskedMessages, type MessageMasker } from "./credential-guard";
 import { executeV2Compaction } from "./compact-client-v2";
 import { loadExtensionConfig } from "./config";
 import {
@@ -72,6 +73,8 @@ type ResponsesCompactOutcome =
 	| { outcome: "success"; compaction: CompactionResult<NativeCompactionDetails> }
 	| { outcome: "aborted" }
 	| { outcome: "blocked" }
+	/** No masking hook answered: nothing was sent, and Pi runs its own compaction. */
+	| { outcome: "unguarded" }
 	| { outcome: "failed" };
 
 export type ExtensionRuntimeDependencies = {
@@ -84,6 +87,8 @@ export type ExtensionRuntimeDependencies = {
 
 /** Per-registration state shared by the provider request and response hooks. */
 type RuntimeState = {
+	/** Asks the masking hook for masked clones; undefined when none answered. */
+	maskMessages?: (ctx: ExtensionContext, messages: readonly AgentMessage[]) => AgentMessage[] | undefined;
 	getThinkingLevel?: () => ThinkingLevel | undefined;
 	/** Compaction entry whose block the in-flight provider request carries. */
 	pendingAnthropicReplay?: string;
@@ -270,6 +275,32 @@ function selectPreparedMessagesAfterWindow(
 	return prepared.slice(held);
 }
 
+const CREDENTIAL_GUARD_UNAVAILABLE = "credential-guard-unavailable";
+
+function maskerFor(state: RuntimeState, ctx: ExtensionContext): MessageMasker {
+	return (messages) => state.maskMessages?.(ctx, messages);
+}
+
+/** Nothing was sent: the masking hook did not answer, so Pi runs its own compaction. */
+function logCredentialGuardUnavailable(
+	ctx: ExtensionContext,
+	config: ExtensionConfig,
+	identity?: { provider?: string; api?: string; model?: string },
+): void {
+	writeDebugArtifact(
+		"compaction-event",
+		{
+			event: "session_before_compact.credential-guard-unavailable",
+			provider: identity?.provider,
+			api: identity?.api,
+			model: identity?.model,
+		},
+		config,
+		ctx,
+	);
+	notifyWarning(ctx, `no masking hook answered ${MASK_MESSAGES_EVENT}; nothing was sent, using pi's own compaction`);
+}
+
 type ResponsesCompactRequestPlan =
 	| {
 		ok: true;
@@ -292,6 +323,7 @@ function planResponsesCompactRequest(
 	branchEntries: readonly SessionEntry[],
 	latestNativeCompaction: ReturnType<typeof resolveReplayableNativeCompaction>,
 	instructions: string,
+	mask: MessageMasker,
 ): ResponsesCompactRequestPlan {
 	if (latestNativeCompaction.ok) {
 		const prepared = selectPreparedMessagesAfterWindow(
@@ -301,6 +333,8 @@ function planResponsesCompactRequest(
 			latestNativeCompaction.entry,
 		);
 		if (!prepared) return { ok: false, reason: "kept-range-inside-legacy-window" };
+		const masked = mask(prepared);
+		if (!masked) return { ok: false, reason: CREDENTIAL_GUARD_UNAVAILABLE };
 		return {
 			ok: true,
 			requestSource: "latest-native-replay",
@@ -309,7 +343,7 @@ function planResponsesCompactRequest(
 				model: runtime.currentModel.id,
 				input: [
 					...(cloneOpaqueWindow(latestNativeCompaction.entry.details.compactedWindow) as ResponsesInputItem[]),
-					...serializeMessagesToResponsesInput(runtime.currentModel, prepared),
+					...serializeMessagesToResponsesInput(runtime.currentModel, masked),
 				],
 				instructions,
 			},
@@ -323,6 +357,12 @@ function planResponsesCompactRequest(
 			config.allowCompactionContinuityBreak)
 	) {
 		const retired = latestNativeCompaction.reason === "affinity-retired";
+		const masked = mask(
+			retired
+				? buildAffinityRetiredSessionMessages(branchEntries, runtime.currentModel)
+				: buildPreparedCompactionMessages(event, branchEntries, true),
+		);
+		if (!masked) return { ok: false, reason: CREDENTIAL_GUARD_UNAVAILABLE };
 		return {
 			ok: true,
 			requestSource:
@@ -330,9 +370,7 @@ function planResponsesCompactRequest(
 			keptMessagesOutsideWindow: !retired,
 			request: serializeMessagesToCompactRequest({
 				model: runtime.currentModel,
-				messages: retired
-					? buildAffinityRetiredSessionMessages(branchEntries, runtime.currentModel)
-					: buildPreparedCompactionMessages(event, branchEntries, true),
+				messages: masked,
 				instructions,
 			}),
 		};
@@ -360,6 +398,7 @@ async function runResponsesV1Compact(
 	config: ExtensionConfig,
 	runtime: NativeCompactionRuntime,
 	dependencies: ExtensionRuntimeDependencies,
+	state: RuntimeState,
 	branchEntries: readonly SessionEntry[] = ctx.sessionManager.getBranch(),
 ): Promise<ResponsesCompactOutcome> {
 	const instructions = buildCompactionInstructions(ctx.getSystemPrompt(), event.customInstructions);
@@ -375,7 +414,19 @@ async function runResponsesV1Compact(
 		return { outcome: "blocked" };
 	}
 
-	const plan = planResponsesCompactRequest(event, config, runtime, branchEntries, latestNativeCompaction, instructions);
+	const plan = planResponsesCompactRequest(
+		event,
+		config,
+		runtime,
+		branchEntries,
+		latestNativeCompaction,
+		instructions,
+		maskerFor(state, ctx),
+	);
+	if (!plan.ok && plan.reason === CREDENTIAL_GUARD_UNAVAILABLE) {
+		logCredentialGuardUnavailable(ctx, config, runtime);
+		return { outcome: "unguarded" };
+	}
 	if (!plan.ok) {
 		writeDebugArtifact(
 			"compaction-event",
@@ -496,6 +547,7 @@ async function runResponsesV2Compact(
 	config: ExtensionConfig,
 	runtime: NativeCompactionRuntime,
 	dependencies: ExtensionRuntimeDependencies,
+	state: RuntimeState,
 	branchEntries: readonly SessionEntry[] = ctx.sessionManager.getBranch(),
 ): Promise<ResponsesCompactOutcome> {
 	const instructions = buildCompactionInstructions(ctx.getSystemPrompt(), event.customInstructions);
@@ -511,7 +563,19 @@ async function runResponsesV2Compact(
 		return { outcome: "blocked" };
 	}
 
-	const plan = planResponsesCompactRequest(event, config, runtime, branchEntries, latestNativeCompaction, instructions);
+	const plan = planResponsesCompactRequest(
+		event,
+		config,
+		runtime,
+		branchEntries,
+		latestNativeCompaction,
+		instructions,
+		maskerFor(state, ctx),
+	);
+	if (!plan.ok && plan.reason === CREDENTIAL_GUARD_UNAVAILABLE) {
+		logCredentialGuardUnavailable(ctx, config, runtime);
+		return { outcome: "unguarded" };
+	}
 	if (!plan.ok) {
 		writeDebugArtifact(
 			"compaction-event",
@@ -672,7 +736,11 @@ async function runAnthropicCompact(
 
 	const branchEntries = ctx.sessionManager.getBranch();
 	const priorReplay = omitPriorReplay ? undefined : resolveAnthropicReplay(branchEntries, identity);
-	const messages = buildPreparedCompactionMessages(event, branchEntries, true);
+	const messages = maskerFor(state, ctx)(buildPreparedCompactionMessages(event, branchEntries, true));
+	if (!messages) {
+		logCredentialGuardUnavailable(ctx, config, identity);
+		return { outcome: "unguarded" };
+	}
 	const headers = Object.fromEntries(
 		Object.entries(auth.headers ?? {}).filter((header): header is [string, string] => header[1] !== null),
 	);
@@ -744,6 +812,21 @@ async function runAnthropicCompact(
 	};
 }
 
+/** Masked clone of the range the compaction model would summarize; undefined without a masking hook. */
+function maskPreparation(
+	mask: MessageMasker,
+	preparation: SessionBeforeCompactEvent["preparation"],
+): SessionBeforeCompactEvent["preparation"] | undefined {
+	const { messagesToSummarize, turnPrefixMessages } = preparation;
+	const masked = mask([...messagesToSummarize, ...turnPrefixMessages]);
+	if (!masked) return undefined;
+	return {
+		...preparation,
+		messagesToSummarize: masked.slice(0, messagesToSummarize.length),
+		turnPrefixMessages: masked.slice(messagesToSummarize.length),
+	};
+}
+
 async function handleSessionBeforeCompact(
 	event: SessionBeforeCompactEvent,
 	ctx: ExtensionContext,
@@ -785,6 +868,9 @@ async function handleSessionBeforeCompact(
 		if (anthropicOutcome.outcome === "aborted") {
 			return { cancel: true };
 		}
+		if (anthropicOutcome.outcome === "unguarded") {
+			return undefined;
+		}
 		// failed: fall through; the Responses branch declines and the fallback runs.
 	}
 
@@ -797,9 +883,9 @@ async function handleSessionBeforeCompact(
 		let responsesOutcome: ResponsesCompactOutcome;
 
 		if (config.compactionVersion === "v2") {
-			responsesOutcome = await runResponsesV2Compact(event, ctx, config, resolution.runtime, dependencies);
+			responsesOutcome = await runResponsesV2Compact(event, ctx, config, resolution.runtime, dependencies, state);
 		} else {
-			responsesOutcome = await runResponsesV1Compact(event, ctx, config, resolution.runtime, dependencies);
+			responsesOutcome = await runResponsesV1Compact(event, ctx, config, resolution.runtime, dependencies, state);
 		}
 
 		if (responsesOutcome.outcome === "success") {
@@ -807,6 +893,9 @@ async function handleSessionBeforeCompact(
 		}
 		if (responsesOutcome.outcome === "aborted") {
 			return { cancel: true };
+		}
+		if (responsesOutcome.outcome === "unguarded") {
+			return undefined;
 		}
 		if (responsesOutcome.outcome === "blocked") {
 			logAffinityRecovery(ctx, config, AFFINITY_COMPACT_BLOCKED, "error");
@@ -835,7 +924,12 @@ async function handleSessionBeforeCompact(
 		event,
 		config,
 		sessionId: getSessionId(ctx),
+		maskPreparation: (preparation) => maskPreparation(maskerFor(state, ctx), preparation),
 	});
+	if (!fallback.ok && fallback.reason === "credential-guard-unavailable") {
+		logCredentialGuardUnavailable(ctx, config);
+		return undefined;
+	}
 	if (fallback.ok) {
 		if (ctx.hasUI) {
 			ctx.ui.notify(
@@ -1116,6 +1210,7 @@ async function recompactAfterAffinityMiss(
 	ctx: ExtensionContext,
 	config: ExtensionConfig,
 	dependencies: ExtensionRuntimeDependencies,
+	state: RuntimeState,
 	branchEntries: readonly SessionEntry[],
 	firstKeptEntryId: string,
 	tokensBefore: number,
@@ -1132,7 +1227,7 @@ async function recompactAfterAffinityMiss(
 		signal: ctx.signal ?? new AbortController().signal,
 	} as unknown as SessionBeforeCompactEvent;
 	const run = config.compactionVersion === "v2" ? runResponsesV2Compact : runResponsesV1Compact;
-	const outcome = await run(event, ctx, config, resolution.runtime, dependencies, branchEntries);
+	const outcome = await run(event, ctx, config, resolution.runtime, dependencies, state, branchEntries);
 	return outcome.outcome === "success" ? outcome.compaction : undefined;
 }
 
@@ -1197,6 +1292,7 @@ async function recoverCompactionAffinity(
 		ctx,
 		config,
 		dependencies,
+		state,
 		pending,
 		failedEntryId,
 		entry.tokensBefore,
@@ -1282,6 +1378,7 @@ export function registerExtensionRuntime(
 ): void {
 	const state: RuntimeState = {
 		getThinkingLevel: () => pi.getThinkingLevel?.(),
+		maskMessages: (ctx, messages) => requestMaskedMessages(pi, getSessionId(ctx), messages),
 	};
 
 	pi.on("session_start", (_event, ctx) => {

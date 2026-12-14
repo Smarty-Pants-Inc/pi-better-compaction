@@ -19,7 +19,8 @@ export type NativeFallbackFailureReason =
 	| "auth-failed"
 	| "aborted"
 	| "empty-summary"
-	| "compact-failed";
+	| "compact-failed"
+	| "credential-guard-unavailable";
 
 export type NativeFallbackResult =
 	| {
@@ -96,6 +97,11 @@ export async function runNativeFallbackCompaction(args: {
 	config: ExtensionConfig;
 	compactFn?: NativeCompactFn;
 	sessionId?: string;
+	/**
+	 * Masks the preparation before it reaches the compaction model. Returns undefined when no
+	 * masking hook answered; the original preparation is then never sent.
+	 */
+	maskPreparation?: (preparation: SessionBeforeCompactEvent["preparation"]) => SessionBeforeCompactEvent["preparation"] | undefined;
 }): Promise<NativeFallbackResult> {
 	const { ctx, event, config } = args;
 	const compactFn = args.compactFn ?? compact;
@@ -129,9 +135,16 @@ export async function runNativeFallbackCompaction(args: {
 		return { ok: false, reason: "auth-failed", modelSpec: spec, errorMessage: auth.error };
 	}
 
+	let preparation = event.preparation;
+	if (args.maskPreparation) {
+		const masked = args.maskPreparation(preparation);
+		if (!masked) return { ok: false, reason: "credential-guard-unavailable", modelSpec: spec };
+		preparation = masked;
+	}
+
 	try {
 		const result = await compactFn(
-			event.preparation,
+			preparation,
 			model,
 			auth.apiKey,
 			filterNullHeaders(auth.headers),

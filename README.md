@@ -120,6 +120,20 @@ When pi triggers compaction (`session_before_compact`):
 
 Selection is by API type, not provider — any OpenAI-compatible proxy speaking a Responses API gets a native compact attempt. If the endpoint doesn't support it, the request fails and falls through to the configured fallback.
 
+## Masking hook
+
+Before this package sends conversation messages to a model provider for compaction (the OpenAI Responses V1 and V2 requests, the Anthropic request, and the configured `compactionModel`), it offers them to a masking hook that other extensions can serve. It emits `smarty:credential-guard:mask:v1` on `pi.events` with:
+
+```ts
+{ v: 1, sessionId: string | undefined, messages: AgentMessage[], result: null }
+```
+
+A listener handles the event synchronously and sets `result` to an array of masked clones, one per message and in the same order (same `role`). The package builds the provider request from `result`, never from `messages`.
+
+If `result` is still `null` after the emit (no listener, a listener that does not answer, a throwing listener, or an answer of the wrong shape), the package sends nothing: it returns from `session_before_compact` without handling it, and Pi runs its own compaction. The same applies to the retired-affinity recompaction. Without a listener, the native OpenAI and Anthropic compaction and the `compactionModel` path are therefore inactive.
+
+The event name is the exported constant `MASK_MESSAGES_EVENT` in `src/credential-guard.ts`.
+
 ## Debugging
 
 Enable debug artifacts:
