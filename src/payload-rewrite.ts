@@ -5,6 +5,8 @@ import type { ResponsesCompatibleRequestPayload } from "./runtime";
 import type { NativeCompactionEntry } from "./types";
 import {
 	compareResponsesInputParity,
+	type GrammarTools,
+	grammarToolsFromPayload,
 	serializeMessagesToResponsesInput,
 	type ResponsesInputContentItem,
 	type ResponsesInputItem,
@@ -247,25 +249,6 @@ function withoutReplayStatus(item: unknown): unknown {
 	return isRecord(item) && (item.type === "function_call" || item.type === "custom_tool_call") ? { ...item, status: undefined } : item;
 }
 
-/**
- * The tools this request sends as grammar (custom) tools: declared as `custom` in its tools or
- * additional_tools, or already replayed by Pi as a custom_tool_call. Pi replays their calls and
- * results with custom item types, so the expected projection must too (smarty-dev#25624).
- */
-function grammarToolNames(payload: ResponsesCompatibleRequestPayload): ReadonlySet<string> {
-	const names = new Set<string>();
-	const declare = (tools: unknown) => {
-		if (!Array.isArray(tools)) return;
-		for (const tool of tools) if (isRecord(tool) && tool.type === "custom" && typeof tool.name === "string") names.add(tool.name);
-	};
-	declare((payload as { tools?: unknown }).tools);
-	for (const item of Array.isArray(payload.input) ? payload.input : []) {
-		if (isAdditionalToolsItem(item)) declare(item.tools);
-		else if (isRecord(item) && item.type === "custom_tool_call" && typeof item.name === "string") names.add(item.name);
-	}
-	return names;
-}
-
 const isToolOutput = (item: unknown): item is Record<string, unknown> =>
 	isRecord(item) && (item.type === "function_call_output" || item.type === "custom_tool_call_output");
 
@@ -422,10 +405,11 @@ export function collectLiveTailMessages(entries: readonly SessionEntry[]): Agent
 }
 
 export function serializeLiveTailToResponsesInput<TApi extends Api>(args: {
+	grammarTools?: GrammarTools;
 	model: Model<TApi>;
 	entries: readonly SessionEntry[];
 }): ResponsesInputItem[] {
-	return serializeMessagesToResponsesInput(args.model, collectLiveTailMessages(args.entries));
+	return serializeMessagesToResponsesInput(args.model, collectLiveTailMessages(args.entries), { grammarTools: args.grammarTools });
 }
 
 function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
@@ -500,7 +484,7 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 	}
 	const compactionSummaryMessage = createCompactionSummaryAgentMessage(args.compactionEntry);
 	const history = [compactionSummaryMessage, ...preCompactionKeptMessages, ...postCompactionTailMessages];
-	const grammarTools = grammarToolNames(args.payload);
+	const grammarTools = grammarToolsFromPayload(args.payload);
 	const projectHistory = (matchLegacyThinking = false) => {
 		const sectionUpdates = edgePreamble ? undefined : new Map<number, ResponsesInputMessageItem>();
 		const input = serializeMessagesToResponsesInput(args.model, history, { sectionUpdates, matchLegacyThinking, grammarTools });

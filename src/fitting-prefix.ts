@@ -101,7 +101,7 @@ export function sizeRequest(
 				let end = payload.input.length;
 				while (end > 0) {
 					const item = payload.input[end - 1] as { role?: string; type?: string };
-					if (item?.role === "assistant" || item?.type === "function_call") {
+					if (item?.role === "assistant" || item?.type === "function_call" || item?.type === "custom_tool_call") {
 						if (unmeasuredReplies === 0) break;
 						unmeasuredReplies--;
 					}
@@ -233,7 +233,8 @@ export async function compactFittingPrefix(plan: Plan) {
 			tail = input.slice(end).map(item => Object.fromEntries(Object.entries(item).filter(([, v]) => v !== undefined)));
 			for (let i = 0; i < tail.length; i++) {
 				const item = tail[i]!;
-				if (!("type" in item) || item.type !== "function_call_output" || estimateInput(item) + replayFrame < limit) continue;
+				if (!("type" in item) || (item.type !== "function_call_output" && item.type !== "custom_tool_call_output") ||
+					estimateInput(item) + replayFrame < limit) continue;
 				const message = starts.get(end + i);
 				if (message?.role !== "toolResult" || message.toolCallId.split("|")[0] !== item.call_id) throw boundary();
 				try {

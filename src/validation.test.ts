@@ -7,6 +7,7 @@ import { inputLimit, refusedBeforeOutput } from "./fitting-prefix";
 import { clearRequestContextCache } from "./request-context-cache";
 import {
 	createResponsesInputParitySignature,
+	grammarToolsFromPayload,
 	serializeMessagesToResponsesInput,
 } from "./serializer";
 import {
@@ -1933,4 +1934,79 @@ test.each([false, true])("native replay keeps a kept grammar-tool call (custom_t
 	const next = request();
 	expect(await beforeProviderRequest({ payload: next }, ctx)).toEqual({ ...next, input: [next.input[0], ...window, ...next.input.slice(-1)] });
 	expect(aborted).toBe(false);
+});
+
+// smarty-dev#25624 review (Astra on 4d5ed46f): under input pressure the V2 inline preflight rebuilds
+// the live history for compaction. A live grammar-tool call must stay a custom call there too.
+test("input pressure: inline V2 compaction keeps a live grammar-tool call and does not abort", async () => {
+	const model = { ...defaultModel, contextWindow: 4000, maxTokens: 1000, compat: { supportsMidConvoSystemMessages: true } };
+	const override = { inputLimit: 3000, reserveTokens: 1000 };
+	const settings = SettingsManager.inMemory({ compaction: { modelOverrides: { [`${model.provider}/${model.id}`]: override } } });
+	const create = spyOn(SettingsManager, "create").mockReturnValue(settings);
+	try {
+		const compactionItem = { type: "compaction", encrypted_content: "opaque" };
+		const { beforeProviderRequest, v2CompactCalls } = await loadHookHarness({ v2CompactResult: { ok: true, compactionItem } });
+		const call = createAssistantEntry("call", [
+			createToolCallBlock("call_cm", "codemode", { code: "return paperclip.complete();" }, "ctc_cm"),
+		], model, "toolUse");
+		call.message!.usage = { input: 2899, output: 100, totalTokens: 2999 };
+		const branch = [
+			createUserEntry("seed", "seed"), call,
+			createToolResultEntry("result", "call_cm|ctc_cm", "codemode", "Completion report accepted. " + "x".repeat(2000)),
+		];
+		const codemode = { type: "custom", name: "codemode", description: "Run code", format: { type: "grammar", syntax: "lark", definition: "start: /.+/" } };
+		const input = convertResponsesMessages(model as never, { messages: convertToLlm(branch.map(toReplayMessage) as never) } as never,
+			new Set([model.provider]), { ...model.compat, grammarToolInputProperties: new Map([["codemode", "code"]]) } as never);
+		expect(input.map((item: any) => item.type)).toContain("custom_tool_call");
+		let aborted = false;
+		const ctx = { ...createContext({ model, branchEntries: branch }), abort: () => { aborted = true; } };
+		const inline = await beforeProviderRequest({ payload: { model: model.id, input, tools: [codemode] } }, ctx) as { input: unknown[] };
+		expect(aborted).toBe(false);
+		expect(v2CompactCalls).toHaveLength(1);
+		expect(inline.input).toContainEqual(compactionItem);
+	} finally {
+		create.mockRestore();
+	}
+});
+
+test("a compaction request rebuilt from the session writes the session's grammar-tool calls as Pi sends them", async () => {
+	const hooks = await loadHookHarness({
+		v2CompactResult: { ok: true, compactionItem: { type: "compaction", id: "cmp_custom", encrypted_content: "opaque" } },
+	});
+	const model = { ...defaultModel, contextWindow: 30000, maxTokens: 1000 };
+	const branch = [
+		createUserEntry("u", "Run the report."),
+		createAssistantEntry("a", [createToolCallBlock("cm", "codemode", { code: "return report();" }, "ctc_cm")], model, "toolUse"),
+		createToolResultEntry("r", "cm|ctc_cm", "codemode", "Report done."),
+	];
+	const codemode = { type: "custom", name: "codemode", description: "Run code", format: { type: "grammar", syntax: "lark", definition: "start: /.+/" } };
+	const ctx = createContext({ model, branchEntries: branch });
+	// A live request shows how Pi represents codemode in this session.
+	await hooks.beforeProviderRequest({ payload: { model: model.id, input: [], tools: [codemode] } }, ctx);
+	const event = { reason: "manual", signal: new AbortController().signal, preparation: {
+		firstKeptEntryId: "r", tokensBefore: 500, messagesToSummarize: [], turnPrefixMessages: [],
+	} };
+	expect(await hooks.sessionBeforeCompact(event, ctx)).toHaveProperty("compaction");
+	const sent = (hooks.v2CompactCalls[0]!.request as { input: unknown[] }).input;
+	expect(sent).toContainEqual({ type: "custom_tool_call", id: "ctc_cm", call_id: "cm", name: "codemode", input: "return report();" });
+	expect(sent).toContainEqual({ type: "custom_tool_call_output", call_id: "cm", output: "Report done." });
+	expect(JSON.stringify(sent)).not.toContain("function_call");
+});
+
+test("grammar-tool and namespaced calls serialize exactly as Pi's own Responses serializer", async () => {
+	const model = { ...defaultModel, compat: { supportsMidConvoSystemMessages: true } };
+	const call = createAssistantEntry("call", [
+		{ ...createToolCallBlock("cm", "codemode", { code: "return 1;", note: "extra" }, "ctc_cm"), namespace: "paperclip" },
+		{ ...createToolCallBlock("rd", "read", { path: "a.txt" }, "fc_rd"), namespace: "fs" },
+	], model, "toolUse");
+	const messages = [toReplayMessage(createUserEntry("u", "Go.")), toReplayMessage(call),
+		toReplayMessage(createToolResultEntry("r1", "cm|ctc_cm", "codemode", "1")),
+		toReplayMessage(createToolResultEntry("r2", "rd|fc_rd", "read", "text"))];
+	const pi = convertResponsesMessages(model as never, { messages: convertToLlm(messages as never) } as never,
+		new Set([model.provider]), { ...model.compat, grammarToolInputProperties: new Map([["codemode", "code"]]) } as never);
+	// The call's grammar property ("code") is not readable by an extension; Pi's replayed input identifies it.
+	const grammarTools = grammarToolsFromPayload({ input: pi });
+	const ours = serializeMessagesToResponsesInput(model as never, messages as never, { grammarTools });
+	const strip = (items: unknown[]) => items.map((item: any) => item.type?.endsWith("call") ? { ...item, status: undefined } : item);
+	expect(strip(ours)).toEqual(strip(pi));
 });

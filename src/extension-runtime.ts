@@ -48,7 +48,7 @@ import {
 	rewriteResponsesPayloadWithNativeReplay,
 	serializeLiveTailToResponsesInput,
 } from "./payload-rewrite";
-import { getCompactionRequestExtras, rememberRequestContext } from "./request-context-cache";
+import { getCompactionRequestExtras, getGrammarTools, rememberRequestContext } from "./request-context-cache";
 import { compactFittingPrefix, estimateInput, InputBoundary, inputLimit, refusedBeforeOutput, sizeRequest } from "./fitting-prefix";
 import {
 	isResponsesCompatiblePayload,
@@ -270,7 +270,11 @@ async function runResponsesV1Compact(
 		requestSource = "latest-native-replay";
 		const input: ResponsesInputItem[] = [
 			...(cloneOpaqueWindow(latestNativeCompaction.entry.details.compactedWindow) as ResponsesInputItem[]),
-			...serializeLiveTailToResponsesInput({ model: runtime.currentModel, entries: liveTailEntries }),
+			...serializeLiveTailToResponsesInput({
+				model: runtime.currentModel,
+				entries: liveTailEntries,
+				grammarTools: getGrammarTools(runtime.model, getSessionId(ctx)),
+			}),
 		];
 		request = {
 			model: runtime.currentModel.id,
@@ -294,6 +298,7 @@ async function runResponsesV1Compact(
 					? buildAffinityRetiredSessionMessages(branchEntries, runtime.currentModel)
 					: buildSessionMessages(ctx),
 			instructions,
+			grammarTools: getGrammarTools(runtime.model, getSessionId(ctx)),
 		});
 	} else {
 		writeDebugArtifact(
@@ -416,6 +421,8 @@ async function runResponsesV2Compact(
 	inline?: { history: unknown[]; frame: number; limit: number },
 ): Promise<ResponsesCompactOutcome> {
 	let starts = new Map<number, Message>();
+	// Write grammar-tool calls as Pi sends them, so an inline history aligns and a split tail keeps their type.
+	const grammarTools = getGrammarTools(runtime.model, getSessionId(ctx));
 	const instructions = buildCompactionInstructions(ctx.getSystemPrompt(), event.customInstructions);
 	const latestNativeCompaction = resolveReplayableNativeCompaction(branchEntries, {
 		provider: runtime.provider,
@@ -437,7 +444,7 @@ async function runResponsesV2Compact(
 		const from = entry.details.keepResponse ? branchEntries.findIndex(item => item.id === entry.firstKeptEntryId) : index + 1;
 		if (from < 0) throw new InputBoundary();
 		const live = collectLiveTailMessages(branchEntries.slice(from).filter(item => item.id !== entry.id));
-		const tail = serializeMessagesToResponsesInput(runtime.currentModel, live, { messageStarts: starts });
+		const tail = serializeMessagesToResponsesInput(runtime.currentModel, live, { messageStarts: starts, grammarTools });
 		const previous = cloneOpaqueWindow(entry.details.compactedWindow) as ResponsesInputItem[];
 		starts = new Map([...starts].map(([i, message]) => [previous.length + i, message]));
 		request = { model: runtime.currentModel.id, input: [...previous, ...tail], instructions };
@@ -456,6 +463,7 @@ async function runResponsesV2Compact(
 				: buildSessionMessages(ctx),
 			instructions,
 			messageStarts: starts,
+			grammarTools,
 		});
 	} else {
 		writeDebugArtifact(

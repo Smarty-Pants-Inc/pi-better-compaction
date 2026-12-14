@@ -79,6 +79,7 @@ export type ResponsesFunctionCallItem = {
 	call_id: string;
 	name: string;
 	arguments: string;
+	namespace?: string;
 };
 
 export type ResponsesFunctionCallOutputItem = {
@@ -94,6 +95,7 @@ export type ResponsesCustomToolCallItem = {
 	call_id: string;
 	name: string;
 	input: string;
+	namespace?: string;
 };
 
 export type ResponsesCustomToolCallOutputItem = {
@@ -143,8 +145,39 @@ export type SerializeResponsesMessagesOptions = {
 	 * Tools Pi sends as grammar (custom) tools in this request. Pi replays their calls and results as
 	 * custom_tool_call / custom_tool_call_output, not function calls (smarty-dev#25624).
 	 */
-	grammarTools?: ReadonlySet<string>;
+	grammarTools?: GrammarTools;
 };
+
+/**
+ * What a request shows about Pi's grammar (custom) tools: their names, and the input Pi sent for each
+ * custom call it replayed (by call id). Pi picks a call's input by the tool's configured property,
+ * which an extension cannot read; the replayed input identifies it.
+ */
+export type GrammarTools = { names: ReadonlySet<string>; inputs: ReadonlyMap<string, string> };
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Grammar tools declared `custom` in a request's tools or additional_tools, or replayed as custom calls. */
+export function grammarToolsFromPayload(payload: { tools?: unknown; input?: unknown }): GrammarTools {
+	const names = new Set<string>();
+	const inputs = new Map<string, string>();
+	const declare = (tools: unknown) => {
+		if (!Array.isArray(tools)) return;
+		for (const tool of tools) if (isPlainRecord(tool) && tool.type === "custom" && typeof tool.name === "string") names.add(tool.name);
+	};
+	declare(payload.tools);
+	for (const item of Array.isArray(payload.input) ? payload.input : []) {
+		if (!isPlainRecord(item)) continue;
+		if (item.type === "additional_tools") declare(item.tools);
+		else if (item.type === "custom_tool_call" && typeof item.name === "string") {
+			names.add(item.name);
+			if (typeof item.call_id === "string" && typeof item.input === "string") inputs.set(item.call_id, item.input);
+		}
+	}
+	return { names, inputs };
+}
 
 export type ResponsesParityReport = {
 	ok: boolean;
@@ -185,10 +218,14 @@ export function serializeMessagesToCompactRequest<TApi extends Api>(args: {
 	messages: AgentMessage[];
 	instructions: string;
 	messageStarts?: Map<number, Message>;
+	grammarTools?: GrammarTools;
 }): NativeCompactionRequestBody {
 	return {
 		model: args.model.id,
-		input: serializeMessagesToResponsesInput(args.model, args.messages, { messageStarts: args.messageStarts }),
+		input: serializeMessagesToResponsesInput(args.model, args.messages, {
+			messageStarts: args.messageStarts,
+			grammarTools: args.grammarTools,
+		}),
 		instructions: sanitizeSurrogates(args.instructions),
 	};
 }
@@ -419,7 +456,7 @@ function serializeAssistantMessage(
 	message: AssistantMessage,
 	messageIndex: number,
 	matchLegacyThinking = false,
-	grammarTools?: ReadonlySet<string>,
+	grammarTools?: GrammarTools,
 ): ResponsesInputItem[] {
 	const items: ResponsesInputItem[] = [];
 	const sameModel = message.provider === model.provider && message.api === model.api && message.model === model.id;
@@ -453,7 +490,11 @@ function serializeAssistantMessage(
 		}
 
 		const [callId, rawItemId] = block.id.split("|");
-		const grammarInput = grammarTools?.has(block.name) ? grammarToolInput(block.arguments) : undefined;
+		// Pi keeps a same-model call's namespace on either call type (openai-responses-shared.ts).
+		const namespace = sameModel && block.namespace !== undefined ? { namespace: block.namespace } : {};
+		const grammarInput = grammarTools?.names.has(block.name)
+			? grammarToolInput(block.arguments, grammarTools.inputs.get(callId))
+			: undefined;
 		if (grammarInput !== undefined) {
 			items.push({
 				type: "custom_tool_call",
@@ -462,6 +503,7 @@ function serializeAssistantMessage(
 				call_id: callId,
 				name: block.name,
 				input: sanitizeSurrogates(grammarInput),
+				...namespace,
 			});
 			continue;
 		}
@@ -472,6 +514,7 @@ function serializeAssistantMessage(
 			call_id: callId,
 			name: block.name,
 			arguments: JSON.stringify(block.arguments),
+			...namespace,
 		});
 	}
 
@@ -479,21 +522,24 @@ function serializeAssistantMessage(
 }
 
 /**
- * Pi stores a grammar tool's call as one string argument (its grammar input property) and replays
- * that string. Any other shape has no single input to replay, so it stays a function call.
+ * Pi replays a grammar tool's call as the string in its configured input property. When the request
+ * shows the input Pi sent for this call, use it only if the call holds that exact string; otherwise
+ * use the call's only string argument. Any other shape has no input to replay: it stays a function call.
  */
-function grammarToolInput(argumentsObject: unknown): string | undefined {
-	if (!argumentsObject || typeof argumentsObject !== "object" || Array.isArray(argumentsObject)) return undefined;
+function grammarToolInput(argumentsObject: unknown, sent?: string): string | undefined {
+	if (!isPlainRecord(argumentsObject)) return undefined;
 	const values = Object.values(argumentsObject);
-	return values.length === 1 && typeof values[0] === "string" ? values[0] : undefined;
+	if (sent !== undefined && values.includes(sent)) return sent;
+	const strings = values.filter((value): value is string => typeof value === "string");
+	return values.length === 1 && strings.length === 1 ? strings[0] : undefined;
 }
 
 function serializeToolResultMessage<TApi extends Api>(
 	message: ToolResultMessage,
 	model: Model<TApi>,
-	grammarTools?: ReadonlySet<string>,
+	grammarTools?: GrammarTools,
 ): ResponsesFunctionCallOutputItem | ResponsesCustomToolCallOutputItem {
-	const type = grammarTools?.has(message.toolName) ? "custom_tool_call_output" : "function_call_output";
+	const type = grammarTools?.names.has(message.toolName) ? "custom_tool_call_output" : "function_call_output";
 	const [callId] = (message.toolCallId ?? "").split("|");
 	const contentItems = normalizeToolResultContent(message.content);
 	const textOutput = contentItems
