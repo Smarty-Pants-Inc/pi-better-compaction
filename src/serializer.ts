@@ -333,11 +333,24 @@ function isSectionUpdate(message: SystemMessage): boolean {
 	);
 }
 
+/**
+ * A person's own user messages, by identity. Pi's convertToLlm passes a user message through unchanged but turns
+ * custom messages, bash executions and summaries into NEW user messages, so identity is the provenance that
+ * survives serialization (messageStarts carries these objects).
+ */
+const piUserMessages = new WeakSet<object>();
+
+/** Whether a serialized message (a messageStarts value) is a person's own user message, not a converted one. */
+export function isPiUserMessage(message: unknown): boolean {
+	return typeof message === "object" && message !== null && piUserMessages.has(message);
+}
+
 export function serializeMessagesToResponsesInput<TApi extends Api>(
 	model: Model<TApi>,
 	messages: AgentMessage[],
 	options: SerializeResponsesMessagesOptions = {},
 ): ResponsesInputItem[] {
+	for (const message of messages) if (message.role === "user") piUserMessages.add(message);
 	const llmMessages = convertToLlm(options.stoppedReplies ? projectStoppedReplies(messages) : messages);
 	const transformedMessages = transformMessagesForResponses(llmMessages, !!options.messageStarts);
 	const input: ResponsesInputItem[] = [];

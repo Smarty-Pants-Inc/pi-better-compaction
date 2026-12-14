@@ -21,6 +21,9 @@ export const MAX_SINGLE_ITEM_TOKENS = 32_768;
 /** Rough chars-per-token ratio for budget estimation. */
 const CHARS_PER_TOKEN = 4;
 
+/** The fixed size an inline image counts as (fitting-prefix.ts inputChars). */
+const INLINE_IMAGE_CHARS = 4800;
+
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return !!value && typeof value === "object" && !Array.isArray(value);
 }
@@ -32,7 +35,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  */
 export function estimateItemTokens(item: unknown): number {
 	try {
-		const length = JSON.stringify(item).length;
+		// An inline image is counted at a fixed size, as the compaction request sizing does (fitting-prefix.ts
+		// inputChars), never by its base64 length: a large image must not crowd out the message it belongs to.
+		const length = JSON.stringify(item, (key, value) =>
+			key === "image_url" && typeof value === "string" && value.startsWith("data:") ? " ".repeat(INLINE_IMAGE_CHARS) : value,
+		).length;
 		return Math.ceil(length / CHARS_PER_TOKEN);
 	} catch {
 		return 0;
@@ -63,6 +70,9 @@ export function isRetainedItem(item: unknown): boolean {
 	return false;
 }
 
+const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
+const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff;
+
 /** Marks where the middle of an oversized newest user message was cut. */
 export function retainedCutMarker(cutChars: number): string {
 	return `\n\n[... ${cutChars} characters cut here so this message fits beside the compaction ...]\n\n`;
@@ -92,8 +102,11 @@ function truncateUserMessage(item: Record<string, unknown>, maxTokens: number): 
 			const text = originals[index]!;
 			const keep = Math.floor(text.length * ratio);
 			if (keep >= text.length) return part.set(text);
-			const head = Math.ceil(keep / 2), tail = Math.floor(keep / 2);
-			part.set(text.slice(0, head) + retainedCutMarker(text.length - head - tail) + text.slice(text.length - tail));
+			let head = Math.ceil(keep / 2), from = text.length - Math.floor(keep / 2);
+			// Never split both halves of a surrogate: a lone half is not valid text.
+			if (head > 0 && isHighSurrogate(text.charCodeAt(head - 1))) head--;
+			if (from < text.length && isLowSurrogate(text.charCodeAt(from))) from++;
+			part.set(text.slice(0, head) + retainedCutMarker(from - head) + text.slice(from));
 		});
 		const tokens = estimateItemTokens(copy);
 		if (tokens <= maxTokens) break;
@@ -107,7 +120,8 @@ function truncateUserMessage(item: Record<string, unknown>, maxTokens: number): 
  * messages that fit within the token budget. Items are selected newest-first
  * (reverse order) and returned in their original chronological order.
  *
- * The newest user message is always kept: when it is larger than `maxItemTokens` it is cut to that size,
+ * The newest user message a person wrote (not a custom message, bash execution or summary that Pi serializes
+ * as a user item; the caller names it by provenance) is always kept: when it is larger than `maxItemTokens` it is cut to that size,
  * start and end kept around a marked cut, never skipped. Otherwise the model would see, after the checkpoint,
  * an older instruction as the latest one and answer it (tracker #25624 take 3; current codex-rs likewise
  * truncates rather than drops the newest retained message, compact_remote_v2.rs). Other oversized individual
@@ -117,9 +131,13 @@ export function buildRetainedMessages(
 	input: readonly unknown[],
 	budget: number = RETAINED_MESSAGE_TOKEN_BUDGET,
 	maxItemTokens: number = MAX_SINGLE_ITEM_TOKENS,
+	/** Index of the newest message a person wrote; by default the last user item. -1: none to keep. */
+	newestUserIndex?: number,
 ): unknown[] {
-	let newestUser = -1;
-	for (let i = 0; i < input.length; i++) if (isRecord(input[i]) && (input[i] as Record<string, unknown>).role === "user") newestUser = i;
+	let newestUser = newestUserIndex ?? -1;
+	if (newestUserIndex === undefined) {
+		for (let i = 0; i < input.length; i++) if (isRecord(input[i]) && (input[i] as Record<string, unknown>).role === "user") newestUser = i;
+	}
 	// Filter to retained roles first.
 	const retained: Array<{ index: number; item: unknown; tokens: number }> = [];
 	for (let i = 0; i < input.length; i++) {

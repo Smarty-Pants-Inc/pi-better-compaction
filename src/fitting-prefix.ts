@@ -5,7 +5,7 @@ import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-a
 import type { ResponsesCompatibleRequestPayload } from "./runtime";
 import type { V2CompactionResult } from "./compact-client-v2";
 import { buildRetainedMessages } from "./retained-messages";
-import type { NativeCompactionRequestBody, ResponsesInputItem } from "./serializer";
+import { isPiUserMessage, type NativeCompactionRequestBody, type ResponsesInputItem } from "./serializer";
 
 // Pi's projection uses four characters per token; pi-ai's no-usage and
 // trailing-text estimate uses 3.5. Count serialized framing as well. These
@@ -248,7 +248,11 @@ export async function compactFittingPrefix(plan: Plan) {
 			}
 		}
 		const prefix = input.slice(0, end);
-		retained = buildRetainedMessages(prefix, undefined, plan.maxItemTokens);
+		// The newest message the person wrote, by provenance: Pi serializes custom messages, bash executions
+		// and summaries as user items too, and those must not displace it.
+		let newestUser = -1;
+		for (const [index, message] of starts) if (index < end && isPiUserMessage(message) && index > newestUser) newestUser = index;
+		retained = buildRetainedMessages(prefix, undefined, plan.maxItemTokens, newestUser);
 		if (split && replayFrame + estimateInput([...retained, ...tail]) >= limit) throw boundary();
 		try {
 			result = await plan.execute({ ...request, input: prefix }, split);
