@@ -4,7 +4,7 @@ merge_queue:
   reset_on_external_merge: always
 
 # smarty-dev's plain rule (smarty-dev#865), as on pi and herdr: the PR, its required checks and this queue
-# are the review; review/astra reads after merge (before it only for credential-masking code); `hold` and DO NOT LAND
+# are the review. The Astra reviewer queues a ready PR after its success verdict; `hold` and DO NOT LAND
 # titles keep a PR out.
 queue_rules:
   # Owner rule 12-14: nothing waits for a reviewer's read, except the paths the principal named
@@ -40,12 +40,7 @@ queue_rules:
       - -draft
       - -label = hold
       - -title ~= (?i)do not land
-      # Owner rule 12-14: nothing waits for a reviewer's read, except the paths the principal
-      # named (credentials, traces, personal data). Here that is credential masking code;
-      # every other PR queues on CI alone and is reviewed after merge.
-      - or:
-          - -files ~= (^|/)(credential-guard|.*mask.*)\.(ts|js|mjs)$
-          - check-success = review/astra
+      - check-success = review/astra
       # Security passes run within 24 h after merge; only a review/security FAILURE (a live harm) holds (smarty-stack#126).
       # Upstream syncs (sync/upstream-*) queue like any PR; review/security runs after merge within 24 h (R-no-security-slips, smarty-dev#2264).
       - check-success = check (22.19.0)
