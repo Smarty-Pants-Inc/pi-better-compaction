@@ -547,8 +547,12 @@ async function runResponsesV2Compact(
 	dependencies: ExtensionRuntimeDependencies,
 	branchEntries: readonly SessionEntry[] = ctx.sessionManager.getBranch(),
 	inline?: { history: unknown[]; frame: number; limit: number },
-	/** Also write Pi's own text summary of the compacted range, beside the opaque item. */
-	textSummary?: { thinkingLevel?: ThinkingLevel },
+	/**
+	 * Also write Pi's own text summary of the compacted range, beside the opaque item. `claimed`: this extension
+	 * owns the attempt and no local fallback is authorized, so the summary is written only once the native item
+	 * has arrived, and only by the current model on the native route, never by a configured compaction model.
+	 */
+	textSummary?: { thinkingLevel?: ThinkingLevel; claimed?: boolean },
 ): Promise<ResponsesCompactOutcome> {
 	let starts = new Map<number, Message>();
 	let previousUser: number | undefined;
@@ -684,15 +688,18 @@ async function runResponsesV2Compact(
 			break;
 		}
 	}
-	// Pi's own text summary, requested beside the native one so it adds no wait of its own: the provider's opaque
-	// item need not carry every fact of the compacted range. It is placed in the window once both arrive.
+	// Pi's own text summary: the provider's opaque item need not carry every fact of the compacted range. It is
+	// placed in the window once both arrive. Unclaimed, it is requested beside the native one so it adds no wait
+	// of its own. Claimed, it waits for the native item, so a refused attempt never sends the history again, and
+	// it goes to the current model only: a configured compaction model is a fallback this attempt may not use.
 	const summaryAbort = new AbortController();
 	const stopSummary = () => summaryAbort.abort();
 	event.signal.addEventListener("abort", stopSummary, { once: true });
 	const latestCompaction = findLatestCompactionEntry(branchEntries);
-	const pendingSummary = textSummary && dependencies.generateCheckpointSummary
+	const requestSummary = () => textSummary && dependencies.generateCheckpointSummary
 		? dependencies.generateCheckpointSummary({
-			ctx, event, config, branchEntries, signal: summaryAbort.signal,
+			ctx, event, signal: summaryAbort.signal,
+			config: textSummary.claimed ? { ...config, compactionModel: undefined } : config, branchEntries,
 			thinkingLevel: textSummary.thinkingLevel, sessionId: getSessionId(ctx),
 			...(inline ? { inline: {
 				messages: buildSessionMessages(ctx),
@@ -707,6 +714,10 @@ async function runResponsesV2Compact(
 			const item = summary.summary ? checkpointSummaryItem(runtime.currentModel, summary.summary, event.preparation.tokensBefore) : undefined;
 			return item ? { ok: true, item, chars: summary.summary.length, summary: summary.summary } : { ok: false, reason: "unserializable" };
 		}).catch((): TextSummaryOutcome => ({ ok: false, reason: summaryAbort.signal.aborted ? "aborted" : "compact-failed" }))
+		: undefined;
+	const early = textSummary?.claimed ? undefined : requestSummary();
+	const pendingSummary = textSummary && dependencies.generateCheckpointSummary
+		? () => early ?? requestSummary()!
 		: undefined;
 	let fitted: Awaited<ReturnType<typeof compactFittingPrefix>>;
 	try {
@@ -1311,7 +1322,7 @@ async function handleSessionBeforeCompact(
 
 		if (config.compactionVersion === "v2") {
 			responsesOutcome = await runResponsesV2Compact(event, ctx, config, resolution.runtime, dependencies,
-				undefined, undefined, { thinkingLevel: state.getThinkingLevel?.() });
+				undefined, undefined, { thinkingLevel: state.getThinkingLevel?.(), claimed });
 		} else {
 			responsesOutcome = await runResponsesV1Compact(event, ctx, config, resolution.runtime, dependencies);
 		}
@@ -1413,7 +1424,7 @@ async function handleSessionBeforeCompact(
 		// The reason code only: errorMessage can carry provider text (debug artifact above).
 		notifyWarning(
 			ctx,
-			`compaction model "${fallback.modelSpec ?? ctx.model?.id}" unusable (${fallback.reason}); using pi's default compaction`,
+			`compaction model "${fallback.modelSpec ?? ctx.model?.id}" unusable (${fallback.reason}); handing off to pi's default compaction`,
 		);
 	}
 	if (nativeFailure) {
@@ -1448,9 +1459,12 @@ function reportCompactionFallback(
 	try {
 		state.record?.(COMPACTION_FALLBACK_ENTRY, record);
 	} catch { /* A journal write failure must not stop the compaction. */ }
+	// Pi's default compaction runs only after this hook returns and may fail too: report the handoff, not a summary.
 	const outcome = via === "cancelled"
 		? "compaction cancelled, no local summary written"
-		: `used a local summary by ${writer}, not a native checkpoint`;
+		: via === "pi-default"
+			? "handing off to Pi's default compaction; any summary it writes is local, not a native checkpoint"
+			: `used a local summary by ${writer}, not a native checkpoint`;
 	notifyLoud(ctx, `${describeNativeFailure(failure.reason, record.status)}; ${outcome}`);
 }
 

@@ -173,11 +173,38 @@ type Plan = {
 	tokensBefore: number;
 	execute: (request: NativeCompactionRequestBody, split: boolean) => Promise<V2CompactionResult>;
 	/**
-	 * Pi's own text summary of the compacted range, already requested (it never rejects). Once the native item
-	 * arrives it opens the window, as Pi places its own summary, and counts against the retained budget first.
+	 * Pi's own text summary of the compacted range (it never rejects), read only once the native item has arrived;
+	 * it may already be under way. It opens the window, as Pi places its own summary, and counts against the
+	 * retained budget after the protected newest user message and before every other retained message.
 	 */
-	textSummary?: Promise<TextSummaryOutcome>;
+	textSummary?: () => Promise<TextSummaryOutcome>;
 };
+
+/**
+ * Fit the window `[...before, ...retained, ...after]` in the input limit by dropping optional retained messages,
+ * oldest first. The newest message the person wrote (`protectedIndex`) is never dropped. Returns the kept
+ * messages and their input indices, or undefined when even the protected message and the fixed items do not fit.
+ */
+function evictToFit(
+	retained: readonly unknown[], indices: readonly number[], protectedIndex: number,
+	before: readonly unknown[], after: readonly unknown[], frame: number, limit: number,
+): { retained: unknown[]; indices: number[] } | undefined {
+	// estimateInput of an array: its brackets, each item and the commas between them.
+	const sizes = retained.map(item => inputChars(item));
+	const fixed = [...before, ...after].map(item => inputChars(item));
+	let count = fixed.length + sizes.length;
+	let chars = 2 + fixed.reduce((sum, size) => sum + size, 0) + sizes.reduce((sum, size) => sum + size, 0) + Math.max(0, count - 1);
+	const keep = retained.map(() => true);
+	const fits = () => frame + Math.ceil(chars / 3.5) < limit;
+	for (let i = 0; i < retained.length && !fits(); i++) {
+		if (indices[i] === protectedIndex) continue;
+		keep[i] = false;
+		chars -= sizes[i]! + (count > 1 ? 1 : 0);
+		count--;
+	}
+	if (!fits()) return undefined;
+	return { retained: retained.filter((_, i) => keep[i]), indices: indices.filter((_, i) => keep[i]) };
+}
 
 export type TextSummaryOutcome = { ok: true; item: ResponsesInputItem; chars: number; summary: string } | { ok: false; reason: string };
 
@@ -241,7 +268,6 @@ export async function compactFittingPrefix(plan: Plan) {
 	let tail: ResponsesInputItem[] = [];
 	let retained: unknown[];
 	let retainedIndices: number[] = [];
-	let newestRetained = -1;
 	let prefix: ResponsesInputItem[] = [];
 	let newestUser = -1;
 	let result: V2CompactionResult;
@@ -277,8 +303,12 @@ export async function compactFittingPrefix(plan: Plan) {
 		if (latestUser < 0 && plan.previousUser !== undefined && plan.previousUser < end) newestUser = plan.previousUser;
 		retainedIndices = [];
 		retained = buildRetainedMessages(prefix, undefined, plan.maxItemTokens, newestUser, retainedIndices);
-		newestRetained = retainedIndices.indexOf(newestUser);
-		if (split && replayFrame + estimateInput([...retained, ...tail]) >= limit) throw boundary();
+		if (split) {
+			// Older retained messages are optional: drop them, oldest first, before refusing a tool turn that fits.
+			const fitted = evictToFit(retained, retainedIndices, newestUser, [], tail, replayFrame, limit);
+			if (!fitted) throw boundary();
+			({ retained, indices: retainedIndices } = fitted);
+		}
 		try {
 			result = await plan.execute({ ...request, input: prefix }, split);
 		} catch (error) {
@@ -294,39 +324,49 @@ export async function compactFittingPrefix(plan: Plan) {
 		if (split) throw boundary();
 		split = true;
 	}
+	// Check again with the actual item, dropping more optional older messages if it needs the room.
+	const native = evictToFit(retained, retainedIndices, newestUser, [], [result.compactionItem, ...tail], replayFrame, limit);
+	if (!native) throw boundary();
+	({ retained, indices: retainedIndices } = native);
 	let window = [...retained, result.compactionItem, ...tail];
-	if (replayFrame + estimateInput(window) >= limit) throw boundary();
 	// Pi's text summary opens the window, where Pi puts its own summary, so the model reads it beside the opaque
-	// item. It is the most important carried content, so it takes the retained budget first and the retained
-	// messages get what is left; an earlier summary it replaces is not retained again. A summary that does not
-	// fit leaves the window native-only, as it was.
+	// item. The newest message the person wrote is reserved first: the summary takes the retained budget it leaves
+	// and the other retained messages get the rest, and a summary that would cut or drop that message is
+	// declined. An earlier summary it replaces is not retained again. A summary that does not fit leaves the
+	// window native-only, as it was.
 	let textSummary: TextSummaryRecord | undefined;
 	if (plan.textSummary) {
-		const outcome = await plan.textSummary;
+		const outcome = await plan.textSummary();
 		if (!outcome.ok) textSummary = outcome;
 		else {
 			const tokens = estimateItemTokens(outcome.item);
+			const protectedAt = retainedIndices.indexOf(newestUser);
+			const protectedItem = protectedAt >= 0 ? JSON.stringify(retained[protectedAt]) : undefined;
+			const reserved = protectedAt >= 0 ? estimateItemTokens(retained[protectedAt]) : 0;
 			const indices: number[] = [];
-			const kept = tokens < RETAINED_MESSAGE_TOKEN_BUDGET
+			let kept = tokens + reserved <= RETAINED_MESSAGE_TOKEN_BUDGET
 				? buildRetainedMessages(prefix, RETAINED_MESSAGE_TOKEN_BUDGET - tokens, plan.maxItemTokens, newestUser, indices, true)
 				: undefined;
-			const candidate = kept && [outcome.item, ...kept, result.compactionItem, ...tail];
+			// The protected message must come through exactly as it would without the summary.
+			if (kept && protectedItem !== undefined && JSON.stringify(kept[indices.indexOf(newestUser)]) !== protectedItem) kept = undefined;
+			const fitted = kept && evictToFit(kept, indices, newestUser, [outcome.item], [result.compactionItem, ...tail], replayFrame, limit);
 			if (!kept) textSummary = { ok: false, reason: "over-budget" };
-			else if (replayFrame + estimateInput(candidate) >= limit) textSummary = { ok: false, reason: "no-room" };
+			else if (!fitted) textSummary = { ok: false, reason: "no-room" };
 			else {
-				retained = kept;
-				window = candidate!;
-				newestRetained = indices.indexOf(newestUser);
-				if (newestRetained >= 0) newestRetained++;
+				({ retained, indices: retainedIndices } = fitted);
+				window = [outcome.item, ...retained, result.compactionItem, ...tail];
 				textSummary = { ok: true, summary: outcome.summary, chars: outcome.chars, index: 0 };
 			}
 		}
 	}
 	// The items before the live tail: the text summary, if there is one, the retained messages and the opaque item.
-	const items = retained.length + (textSummary?.ok ? 2 : 1);
+	// Every offset is taken from this final selection.
+	const lead = textSummary?.ok ? 1 : 0;
+	const items = retained.length + lead + 1;
 	for (const spill of spills) spill.index += items;
 	// Where the newest message the person wrote sits in the new window, for the next compaction: in the live
 	// tail if it is there, else among the retained messages.
-	const newestUserIndex = latestUser >= end ? items + latestUser - end : newestRetained >= 0 ? newestRetained : undefined;
+	const newestRetained = retainedIndices.indexOf(newestUser);
+	const newestUserIndex = latestUser >= end ? items + latestUser - end : newestRetained >= 0 ? newestRetained + lead : undefined;
 	return { ok: true as const, result, window, retained: retained.length, end, split, spills, newestUserIndex, textSummary };
 }

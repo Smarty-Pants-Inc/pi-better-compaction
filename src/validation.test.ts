@@ -1726,13 +1726,16 @@ test.each([
 
 			expect({ where, leaked: `${ui.join("\n")}\n${stderr}\n${JSON.stringify(appended)}`.includes(PLANTED_PROVIDER_TEXT) })
 				.toEqual({ where, leaked: false });
-			expect(warned).toContain("native compaction refused (HTTP 400); used a local summary by ");
 			if (fallbackFails) {
-				// The secondary warning names only the reason code; Pi's own compaction follows.
-				if (withUI) expect(warned).toContain(`compaction model "${model.provider}/${model.id}" unusable (compact-failed)`);
+				// Pi's own compaction runs after the hook and may fail too: a handoff is reported, never a summary.
+				expect(warned).toContain("native compaction refused (HTTP 400); handing off to Pi's default compaction; any summary it writes is local, not a native checkpoint");
+				expect(warned).not.toContain("used a local summary");
+				// The secondary warning names only the reason code.
+				if (withUI) expect(warned).toContain(`compaction model "${model.provider}/${model.id}" unusable (compact-failed); handing off to pi's default compaction`);
 				expect(result).toBeUndefined();
 				expect(appended.map((entry) => (entry.data as { via?: string }).via)).toEqual(["pi-default"]);
 			} else {
+				expect(warned).toContain("native compaction refused (HTTP 400); used a local summary by ");
 				expect((result as { compaction?: { details?: unknown } }).compaction?.details).toMatchObject({ fallback: true });
 			}
 		}
@@ -2160,6 +2163,232 @@ test("a later native compaction updates the previous text summary and does not k
 	expect(window).toEqual([newSummary, u1Item, u2Item, item]);
 	expect(result.compaction.details).toMatchObject({ textSummary: true, textSummaryIndex: 0, newestUserIndex: 2 });
 	expect(result.compaction.summary).toBe("NEW SUMMARY R1-001=5 R1-002=6");
+});
+
+// A Responses SSE body, for the fake servers below.
+const sseBody = (events: unknown[]) => new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+	headers: { "content-type": "text/event-stream" },
+});
+const sseUsage = { input_tokens: 100, output_tokens: 20, total_tokens: 120 };
+function sseText(id: string, text: string) {
+	const item = { type: "message", id: `msg_${id}`, role: "assistant", status: "completed", content: [{ type: "output_text", text, annotations: [] }] };
+	return sseBody([
+		{ type: "response.created", response: { id } },
+		{ type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", content: [] } },
+		{ type: "response.output_text.delta", output_index: 0, content_index: 0, delta: text },
+		{ type: "response.output_item.done", output_index: 0, item },
+		{ type: "response.completed", response: { id, status: "completed", usage: sseUsage } },
+	]);
+}
+
+test("a claimed native attempt never sends the history to a configured compaction model: not on a delayed refusal, and its text summary is written by the current model once the item arrives", async () => {
+	const { runNativeFallbackCompaction } = await import("./native-fallback");
+	const { executeV2Compaction } = await import("./compact-client-v2");
+	const { compact: piCompact } = await import("../node_modules/@earendil-works/pi-coding-agent/dist/core/compaction/compaction.js");
+	// Every request each server receives, in arrival order.
+	const nativeRoute: string[] = [];
+	const fallbackRoute: string[] = [];
+	let refuse = true;
+	// Set when the configured compaction model's credential is looked up, i.e. a request to it is being prepared;
+	// resolved when that request reaches its server. A refusal is delayed until such a request has arrived.
+	let fallbackPrepared = false;
+	let fallbackArrived!: () => void;
+	const arrived = new Promise<void>((resolve) => { fallbackArrived = resolve; });
+	const fallbackServer = Bun.serve({
+		port: 0,
+		async fetch(request) {
+			await request.json();
+			fallbackRoute.push("summary");
+			fallbackArrived();
+			return sseText("resp_fallback", "## Goal\nFALLBACK MODEL SUMMARY");
+		},
+	});
+	const nativeServer = Bun.serve({
+		port: 0,
+		async fetch(request) {
+			const { input } = await request.json() as { input: unknown[] };
+			if ((input.at(-1) as { type?: string } | undefined)?.type !== "compaction_trigger") {
+				nativeRoute.push("summary");
+				return sseText("resp_current", "## Goal\nCURRENT MODEL SUMMARY");
+			}
+			nativeRoute.push("compaction");
+			if (!refuse) {
+				return sseBody([
+					{ type: "response.output_item.done", output_index: 0, item: { type: "compaction", id: "cmp_claimed", encrypted_content: "opaque" } },
+					{ type: "response.completed", response: { id: "resp_cmp", status: "completed", usage: sseUsage } },
+				]);
+			}
+			if (fallbackPrepared) await arrived;
+			return new Response(JSON.stringify({ error: { message: "refused", type: "invalid_request_error" } }), {
+				status: 400, headers: { "content-type": "application/json" },
+			});
+		},
+	});
+	try {
+		const model = {
+			...defaultModel, baseUrl: `http://127.0.0.1:${nativeServer.port}/v1`, contextWindow: 272_000, maxTokens: 128_000,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		};
+		const summarizer = { ...model, provider: "acme", id: "summarizer", baseUrl: `http://127.0.0.1:${fallbackServer.port}/v1` };
+		const { sessionBeforeCompact, fallbackCalls } = await loadHookHarness({
+			config: { compactionModel: "acme/summarizer" },
+			executeV2: (args) => executeV2Compaction(args as never),
+			// The production generator over the production fallback runner, with Pi's real compact() (the package
+			// entry is mocked in tests) writing through the fake servers.
+			checkpointSummary: createCheckpointSummaryGenerator((args) => runNativeFallbackCompaction({ ...args, compactFn: piCompact as never })),
+		});
+		const branch = [
+			createUserEntry("u1", "TEST first instruction"),
+			createAssistantEntry("a1", [createTextBlock("DONE", "final_answer")], model),
+			createUserEntry("u2", "TEST second instruction"),
+		];
+		const base = createContext({ branchEntries: branch, model, registryModels: [summarizer] });
+		const ctx = {
+			...base,
+			modelRegistry: {
+				...base.modelRegistry,
+				getApiKeyAndHeaders: async (target: { provider: string }) => {
+					if (target.provider === "acme") fallbackPrepared = true;
+					return { ok: true, apiKey: "sk-test-native-compaction" };
+				},
+			},
+		};
+		const event = () => ({
+			reason: "threshold", willRetry: false, signal: new AbortController().signal, customInstructions: undefined,
+			preparation: {
+				firstKeptEntryId: "u2", tokensBefore: 100_000, previousSummary: undefined,
+				messagesToSummarize: branch.slice(0, 2).map(toReplayMessage), turnPrefixMessages: [], isSplitTurn: false,
+				fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+				settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 },
+			},
+		});
+
+		// The native route refuses, late. No other model received the history, and no summary was written.
+		expect(await sessionBeforeCompact(event(), ctx)).toEqual({ nativeFailure: "native_refused" });
+		// RED before the fix: the summary request went to the configured model while the native one was pending.
+		expect({ fallbackPrepared, fallbackRoute, nativeRoute }).toEqual({ fallbackPrepared: false, fallbackRoute: [], nativeRoute: ["compaction"] });
+		expect(fallbackCalls).toHaveLength(0);
+
+		// The native route answers: the text summary follows the item, on the current model at the native endpoint.
+		refuse = false;
+		const result = await sessionBeforeCompact(event(), ctx) as { compaction: { summary: string; details: Record<string, unknown> & { compactedWindow: unknown[] } } };
+		expect({ fallbackPrepared, fallbackRoute, nativeRoute }).toEqual({
+			fallbackPrepared: false, fallbackRoute: [], nativeRoute: ["compaction", "compaction", "summary"],
+		});
+		expect(result.compaction.details).toMatchObject({ textSummary: true, textSummaryIndex: 0 });
+		expect(result.compaction.summary).toBe("## Goal\nCURRENT MODEL SUMMARY");
+		expect(fallbackCalls).toHaveLength(0);
+	} finally {
+		nativeServer.stop(true);
+		fallbackServer.stop(true);
+	}
+});
+
+test("a tool turn that fits once an older optional message is dropped is compacted, not refused", async () => {
+	// A 128,000-token route. The older message (75k chars) and the newest page (175k chars) both fit the 65,536
+	// retained budget (~62,500 tokens), but beside the complete tool group (~210k chars) the split replay is
+	// ~131k tokens by the request estimate. Without the older message it is ~110k and fits.
+	const { sessionBeforeCompact, beforeProviderRequest, v2CompactCalls } = await loadHookHarness({
+		v2CompactResult: { ok: true, compactionItem: { type: "compaction", id: "cmp_fit", encrypted_content: "opaque" } },
+	});
+	const model = { ...defaultModel, contextWindow: 128_000, maxTokens: 32_000 };
+	const page = "TEST latest page\n" + "row 7; ".repeat(25_000);
+	const calls = [1, 2, 3].map((n) => createToolCallBlock(`call_fit${n}`, "read", { path: `part${n}.txt` }));
+	const branch: TestSessionEntry[] = [
+		createUserEntry("older", "TEST older notes\n" + "o".repeat(75_000)),
+		createAssistantEntry("older_reply", [createTextBlock("NOTED", "final_answer")], model),
+		createUserEntry("page", page),
+		createAssistantEntry("calls", calls, model, "toolUse"),
+		...calls.map((call, n) => createToolResultEntry(`result${n + 1}`, call.id, call.name, `TEST part ${n + 1}\n` + "p".repeat(70_000))),
+	];
+	let refused = false;
+	const result = await sessionBeforeCompact({
+		reason: "threshold", signal: new AbortController().signal,
+		preparation: { firstKeptEntryId: "page", tokensBefore: 131_000, messagesToSummarize: [], turnPrefixMessages: [] },
+	}, { ...createContext({ model, branchEntries: branch }), abort: () => { refused = true; } }) as {
+		compaction?: { details: TestSessionEntry["details"]; summary: string; firstKeptEntryId: string };
+	};
+	// RED before the fix: the hook refused the turn (owner_failed) before sending the prefix.
+	expect({ refused, compacted: !!result.compaction }).toEqual({ refused: false, compacted: true });
+	expect(v2CompactCalls).toHaveLength(1);
+	const serialized = JSON.parse(JSON.stringify(await serializeResponsesInput(model, branch.map(toReplayMessage))));
+	// The native request is the prefix up to the tool group; the tool group follows the item verbatim.
+	expect((v2CompactCalls[0]!.request as { input: unknown[] }).input).toEqual(serialized.slice(0, 3));
+	const window = result.compaction!.details!.compactedWindow;
+	expect(window).toEqual([serialized[2], { type: "compaction", id: "cmp_fit", encrypted_content: "opaque" }, ...serialized.slice(3)]);
+	// The offsets are those of the final selection: the page is the first item.
+	expect(result.compaction!.details!.newestUserIndex).toBe(0);
+	const entry: TestSessionEntry = { type: "compaction", id: "cp_fit", timestamp: nextTimestamp(), ...result.compaction! };
+	const branchEntries = [...branch, entry];
+	const payload = await buildPiReplayPayload({ model, instructions: "instructions", freshPreamble: "fresh", branchEntries, compactionEntry: entry });
+	const replay = await beforeProviderRequest({ payload }, createContext({ model, branchEntries })) as { input: unknown[] };
+	expect(replay.input.slice(1)).toEqual(window);
+	expect(replay.input.filter((item) => (item as { role?: string }).role === "user").at(-1))
+		.toEqual({ role: "user", content: [{ type: "input_text", text: page }] });
+});
+
+test("a text summary that would cut or drop the newest message the person wrote is declined; the next replay and re-compaction keep it", async () => {
+	// A short instruction with 14 inline images: ~16,800 estimated tokens in images alone, which no text cut can
+	// reduce. A ~50,000-token summary leaves ~15,500 of the 65,536 retained tokens, so beside it the instruction
+	// cannot be kept, and an older prompt would be read as the newest one.
+	const summaries = ["S".repeat(200_000), "SHORT SUMMARY"];
+	const { sessionBeforeCompact, beforeProviderRequest } = await loadHookHarness({
+		v2CompactResult: { ok: true, compactionItem: { type: "compaction", id: "cmp_user", encrypted_content: "opaque" } },
+		checkpointSummary: async () => ({ ok: true, summary: summaries.shift()! }),
+	});
+	const model = { ...defaultModel, input: ["text", "image"], contextWindow: 272_000, maxTokens: 128_000 };
+	const images = Array.from({ length: 14 }, (_, n) => ({ type: "image", mimeType: "image/png", data: `iVBORw0KGgo${n}` }));
+	const shots: TestSessionEntry = {
+		type: "message", id: "shots", timestamp: nextTimestamp(),
+		message: { role: "user", content: [{ type: "text", text: "TEST compare these screenshots" }, ...images], timestamp: Date.now() },
+	};
+	const call = createToolCallBlock("call_shots", "inspect", { n: 1 });
+	const branch: TestSessionEntry[] = [
+		createUserEntry("older", "TEST older prompt"),
+		createAssistantEntry("older_reply", [createTextBlock("OLDER OK", "final_answer")], model),
+		shots,
+		createAssistantEntry("shots_call", [call], model, "toolUse"),
+		createToolResultEntry("shots_result", call.id, call.name, "TEST inspected"),
+	];
+	const [shotsItem] = await serializeResponsesInput(model, [toReplayMessage(shots)]);
+	const event = (firstKeptEntryId: string) => ({
+		reason: "threshold", signal: new AbortController().signal,
+		preparation: {
+			firstKeptEntryId, tokensBefore: 100_000, messagesToSummarize: [], turnPrefixMessages: [],
+			settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 },
+		},
+	});
+	const first = await sessionBeforeCompact(event("shots"), createContext({ model, branchEntries: branch })) as {
+		compaction: { details: TestSessionEntry["details"] & Record<string, unknown>; summary: string; firstKeptEntryId: string };
+	};
+	const window = first.compaction.details!.compactedWindow;
+	// RED before the fix: the summary was accepted, the screenshots message dropped and no newest-user index kept.
+	expect({ kept: window.some((item) => JSON.stringify(item) === JSON.stringify(shotsItem)), index: first.compaction.details!.newestUserIndex })
+		.toEqual({ kept: true, index: window.findIndex((item) => JSON.stringify(item) === JSON.stringify(shotsItem)) });
+	expect(first.compaction.details).toMatchObject({ textSummary: false, textSummaryReason: "over-budget" });
+	expect(first.compaction.summary).toBe(NATIVE_COMPACTION_FALLBACK_SUMMARY);
+	const users = (input: unknown[]) => input.filter((item) => (item as { role?: string }).role === "user");
+
+	// The next request continues the screenshots turn.
+	const entry: TestSessionEntry = { type: "compaction", id: "cp_user", timestamp: nextTimestamp(), ...first.compaction };
+	const replayed = [...branch, entry];
+	const payload = await buildPiReplayPayload({ model, instructions: "instructions", freshPreamble: "fresh", branchEntries: replayed, compactionEntry: entry });
+	const replay = await beforeProviderRequest({ payload }, createContext({ model, branchEntries: replayed })) as { input: unknown[] };
+	expect(users(replay.input).at(-1)).toEqual(shotsItem);
+
+	// A re-compaction in the same tool turn, with a summary that fits beside it, keeps it after the summary.
+	const next = createToolCallBlock("call_shots2", "inspect", { n: 2 });
+	const before = [...replayed, createAssistantEntry("shots_call2", [next], model, "toolUse"),
+		createToolResultEntry("shots_result2", next.id, next.name, "TEST inspected again")];
+	const again = await sessionBeforeCompact(event("shots_call2"), createContext({ model, branchEntries: before })) as typeof first;
+	const againWindow = again.compaction.details!.compactedWindow;
+	expect(again.compaction.details).toMatchObject({ textSummary: true, textSummaryIndex: 0 });
+	expect(againWindow[again.compaction.details!.newestUserIndex!]).toEqual(shotsItem);
+	const last: TestSessionEntry = { type: "compaction", id: "cp_user2", timestamp: nextTimestamp(), ...again.compaction };
+	const lastBranch = [...before, last];
+	const lastPayload = await buildPiReplayPayload({ model, instructions: "instructions", freshPreamble: "fresh", branchEntries: lastBranch, compactionEntry: last });
+	const lastReplay = await beforeProviderRequest({ payload: lastPayload }, createContext({ model, branchEntries: lastBranch })) as { input: unknown[] };
+	expect(users(lastReplay.input).at(-1)).toEqual(shotsItem);
 });
 
 test.each(["pi:private-native-compaction:v1", "pi:native-overflow-eligible:v1"])(
