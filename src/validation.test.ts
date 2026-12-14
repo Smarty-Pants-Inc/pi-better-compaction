@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import type { ThinkingContent } from "@earendil-works/pi-ai";
 import { convertResponsesMessages } from "@earendil-works/pi-ai/api/openai-responses-shared";
 import { buildSessionContext, convertToLlm, SettingsManager } from "@earendil-works/pi-coding-agent";
-import { createCheckpointSummaryGenerator, type GenerateCheckpointSummary } from "./checkpoint-summary";
+import { createCheckpointSummaryGenerator, SUMMARY_MASK_UNAVAILABLE, type GenerateCheckpointSummary } from "./checkpoint-summary";
 import { describeUnreadableCheckpoint, registerExtensionRuntime } from "./extension-runtime";
 import { inputLimit, refusedBeforeOutput } from "./fitting-prefix";
 import { clearRequestContextCache } from "./request-context-cache";
@@ -279,6 +279,14 @@ async function buildPiReplayPayload(args: {
 			}))),
 		],
 	};
+}
+
+/** Pi's parent links, as getBranch() returns them root-to-leaf: set where a fixture has none. */
+function linkEntries(branch: TestSessionEntry[]): TestSessionEntry[] {
+	branch.forEach((entry, index) => {
+		if (!("parentId" in entry)) (entry as { parentId?: string | null }).parentId = index > 0 ? branch[index - 1]!.id : null;
+	});
+	return branch;
 }
 
 function createContext(args: {
@@ -1817,13 +1825,50 @@ test("a text summary never costs the protected newest user message: it is declin
 		const again = await sessionBeforeCompact({
 			...thresholdEvent(next, "a_more"),
 			preparation: { ...thresholdEvent(next, "a_more").preparation, previousSummary: NATIVE_COMPACTION_FALLBACK_SUMMARY, messagesToSummarize: [] },
-		}, createContext({ branchEntries: next, model: luna })) as CompactionOutput;
+		}, createContext({ branchEntries: linkEntries(next), model: luna })) as CompactionOutput;
 		// The native-only checkpoint's range is summarized again from the branch, then what follows its kept boundary.
 		expect(requests.map((request) => request.kind)).toEqual(["compaction", "summary", "summary"]);
 		expect(requests[0]!.input).toContainEqual(newestItem);
 		expect(again.compaction.details).toMatchObject({ textSummary: false, textSummaryReason: "over-budget" });
 		expect(again.compaction.details.compactedWindow).toContainEqual(newestItem);
 	});
+});
+
+test("the summary generator masks the final projected messages, edits and the earlier summary included, and declines when masking cannot be established", async () => {
+	const runs: Array<{ previousSummary?: string; messagesToSummarize: unknown[] }> = [];
+	const generate = createCheckpointSummaryGenerator(async (args) => {
+		runs.push(args.event.preparation as never);
+		return { ok: true, result: { summary: `## Summary ${runs.length}` } } as never;
+	});
+	const answer = createAssistantEntry("answer", [createTextBlock("Original answer", "final_answer")]);
+	const readable = { type: "compaction", id: "readable", timestamp: nextTimestamp(), summary: "Earlier summary SECRETVALUE", firstKeptEntryId: "u0", tokensBefore: 1 } as TestSessionEntry;
+	const opaque = { type: "compaction", id: "opaque", timestamp: nextTimestamp(), summary: NATIVE_COMPACTION_FALLBACK_SUMMARY, firstKeptEntryId: "u1", tokensBefore: 1 } as TestSessionEntry;
+	const history = linkEntries([
+		createUserEntry("u0", "First question"), readable, answer, createUserEntry("u1", "Second question"), opaque,
+		{ type: "context_edit", id: "edit", timestamp: nextTimestamp(), targetId: "answer", replacement: { content: "Corrected SECRETVALUE" } },
+		createUserEntry("u2", "Third question"),
+	]);
+	const args = (mask: ((messages: unknown[]) => unknown[] | undefined) | undefined) => ({
+		ctx: createContext({ branchEntries: history }) as never, config: {} as never, branchEntries: history as never, signal: new AbortController().signal,
+		event: { preparation: { firstKeptEntryId: "u2", tokensBefore: 1, messagesToSummarize: [], turnPrefixMessages: [], settings: { enabled: true, reserveTokens: 1, keepRecentTokens: 1 } } } as never,
+		history: history as never, ...(mask ? { mask: mask as never } : {}),
+	});
+	const masks: unknown[][] = [];
+	const result = await generate(args((messages) => (masks.push(messages), JSON.parse(JSON.stringify(messages).replaceAll("SECRETVALUE", "MASKED")))));
+	expect(result).toMatchObject({ ok: true, summary: "## Summary 2" });
+	// One request to the hook, over the effective messages: the replacement, never the original answer.
+	expect(masks).toHaveLength(1);
+	expect(JSON.stringify(masks[0])).toContain("Corrected SECRETVALUE");
+	expect(JSON.stringify(masks[0])).not.toContain("Original answer");
+	expect(runs[0]!.previousSummary).toBe("Earlier summary MASKED");
+	expect(JSON.stringify(runs)).toContain("Corrected MASKED");
+	expect(JSON.stringify(runs)).not.toContain("SECRETVALUE");
+	// No answer, or an answer of another shape: nothing is sent.
+	runs.length = 0;
+	for (const mask of [() => undefined, (messages: unknown[]) => messages.slice(1)]) {
+		expect(await generate(args(mask))).toEqual({ ok: false, reason: SUMMARY_MASK_UNAVAILABLE });
+	}
+	expect(runs).toHaveLength(0);
 });
 
 test("a native compaction whose text summary fails stays native-only, records why, and warns once per reason", async () => {
@@ -1946,12 +1991,15 @@ const echoDecisions = (input: unknown[]) => {
 	return `## Decisions\n${DECISIONS.filter((decision) => text.includes(decision)).join("\n") || "none"}`;
 };
 
-async function successFailureSuccess(options: { breakCoverage?: boolean } = {}) {
+const OBSOLETE_CODE = "OBSOLETE-CODE-17";
+const CORRECTED_CODE = "CORRECTED-CODE-42";
+
+async function successFailureSuccess(options: { breakCoverage?: boolean; edit?: "replace" | "omit" } = {}) {
 	let failSummary = false;
 	return withFakeResponsesServer({ summary: echoDecisions, failSummary: () => failSummary }, async ({ baseUrl, requests }) => {
 		const luna = fakeServerModel(baseUrl);
 		const { sessionBeforeCompact, beforeProviderRequest } = await productionSummaryHarness();
-		const ctx = (branch: TestSessionEntry[]) => createContext({ branchEntries: branch, model: luna });
+		const ctx = (branch: TestSessionEntry[]) => createContext({ branchEntries: linkEntries(branch), model: luna });
 		const settings = { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 };
 		const fileOps = () => ({ read: new Set(), written: new Set(), edited: new Set() });
 		const commit = (id: string, result: CompactionOutput) => ({ type: "compaction", id, timestamp: nextTimestamp(), ...result.compaction }) as never as TestSessionEntry;
@@ -1983,7 +2031,10 @@ async function successFailureSuccess(options: { breakCoverage?: boolean } = {}) 
 		const a = await sessionBeforeCompact(prepare(branch, undefined, "g1"), ctx(branch)) as CompactionOutput;
 		expect(a.compaction.details).toMatchObject({ textSummary: true, textSummaryIndex: 0 });
 		const cpA = commit("cp_a", a);
-		branch.push(cpA, ...decision("d2", `Record ${DECISIONS[1]} too.`), ...filler("f2"), ...filler("g2"));
+		branch.push(cpA, ...decision("d2", `Record ${DECISIONS[1]} too.`));
+		// An answer before B's kept boundary, which an edit after that boundary corrects or removes.
+		if (options.edit) branch.push(createUserEntry("q_code", "Which code word?"), createAssistantEntry("a_code", [createTextBlock(`The code word is ${OBSOLETE_CODE}.`, "final_answer")], luna));
+		branch.push(...filler("f2"), ...filler("g2"));
 
 		// B: the summary fails. The checkpoint is native-only and still carries A's summary, at a recorded position.
 		failSummary = true;
@@ -1993,7 +2044,14 @@ async function successFailureSuccess(options: { breakCoverage?: boolean } = {}) 
 		const cpB = commit("cp_b", b);
 		// The range B covered starts at A's kept boundary; without it the range cannot be read back.
 		if (options.breakCoverage) cpA.firstKeptEntryId = "pruned";
-		branch.push(cpB, ...decision("d3", `Record ${DECISIONS[2]} as well.`), ...filler("f3"), ...filler("g3"),
+		branch.push(cpB);
+		if (options.edit) {
+			branch.push({
+				type: "context_edit", id: "edit_code", timestamp: nextTimestamp(), targetId: "a_code",
+				replacement: options.edit === "replace" ? { content: `The code word is ${CORRECTED_CODE}.` } : null,
+			});
+		}
+		branch.push(...decision("d3", `Record ${DECISIONS[2]} as well.`), ...filler("f3"), ...filler("g3"),
 			createUserEntry("u_new", "Newest instruction: list every decision."),
 			createAssistantEntry("u_new_ack", [createTextBlock("Working", "final_answer")], luna));
 
@@ -2046,6 +2104,112 @@ test("success, failure, success without established coverage: no summary replace
 	const entry = { type: "compaction", id: "cp_c", timestamp: nextTimestamp(), ...c.compaction };
 	expect(describeUnreadableCheckpoint([entry] as never, { provider: "other", api: "openai-responses", id: "other-model" })).toBeDefined();
 	void luna;
+});
+
+for (const edit of ["replace", "omit"] as const) {
+	test(`success, failure, success: a context_edit after the native-only checkpoint's kept boundary ${edit === "replace" ? "replaces" : "omits"} its target before that boundary in the rebuilt summary`, async () => {
+		const { c, requests } = await successFailureSuccess({ edit });
+		// Before: the first range was projected without the edit and sent the obsolete answer; the second had the
+		// edit but not its target.
+		const summaries = requests.filter((request) => request.kind === "summary").map((request) => JSON.stringify(request.input));
+		expect(summaries).toHaveLength(2);
+		expect(summaries.filter((body) => body.includes(OBSOLETE_CODE))).toHaveLength(0);
+		expect(summaries[0]).toContain("Which code word?");
+		expect(summaries.map((body) => body.includes(CORRECTED_CODE))).toEqual(edit === "replace" ? [true, false] : [false, false]);
+		expect(c.compaction.details).toMatchObject({ textSummary: true, textSummaryIndex: 0 });
+	});
+}
+
+/**
+ * A native-only checkpoint (its summary failed) kept at `kept`, then a new turn, recompacted with the branch as
+ * Pi's getBranch() returns it once `drop` is gone: it stops at the missing parent and returns the suffix.
+ */
+async function recompactAfterNativeOnly(prefix: (luna: TestModel) => TestSessionEntry[], drop: readonly string[]) {
+	let failSummary = true;
+	return withFakeResponsesServer({ summary: () => "## Rebuilt", failSummary: () => failSummary }, async ({ baseUrl, requests }) => {
+		const luna = fakeServerModel(baseUrl) as TestModel;
+		const { sessionBeforeCompact } = await productionSummaryHarness();
+		const full = linkEntries([
+			...prefix(luna),
+			createUserEntry("kept", "Retained boundary survives"),
+			createAssistantEntry("kept_ack", [createTextBlock("Kept answer", "final_answer")], luna),
+		]);
+		const first = await sessionBeforeCompact(thresholdEvent(full, "kept"), createContext({ branchEntries: full, model: luna })) as CompactionOutput;
+		expect(first.compaction.summary).toBe(NATIVE_COMPACTION_FALLBACK_SUMMARY);
+		full.push(
+			{ type: "compaction", id: "opaque", timestamp: nextTimestamp(), ...first.compaction } as never,
+			createUserEntry("tail", "Next question"),
+			createAssistantEntry("tail_ack", [createTextBlock("Tail answer", "final_answer")], luna),
+		);
+		linkEntries(full);
+		const branch = full.filter((entry) => !drop.includes(entry.id));
+		failSummary = false;
+		requests.length = 0;
+		const event = thresholdEvent(branch, "tail_ack");
+		const from = branch.findIndex((entry) => entry.id === "kept");
+		const again = await sessionBeforeCompact({
+			...event,
+			preparation: {
+				...event.preparation, previousSummary: NATIVE_COMPACTION_FALLBACK_SUMMARY,
+				messagesToSummarize: branch.slice(from, -1).filter((entry) => entry.type === "message").map(toReplayMessage),
+			},
+		}, createContext({ branchEntries: branch, model: luna })) as CompactionOutput;
+		return { again, summaries: requests.filter((request) => request.kind === "summary").map((request) => JSON.stringify(request.input)) };
+	});
+}
+
+const EARLIER_SUMMARY = "A surviving nonempty earlier summary.";
+const plainCheckpoint = (id: string, firstKeptEntryId: string) =>
+	({ type: "compaction", id, timestamp: nextTimestamp(), summary: EARLIER_SUMMARY, firstKeptEntryId, tokensBefore: 500 }) as TestSessionEntry;
+
+test("re-compaction after a native-only checkpoint on a truncated branch: a missing parent before the surviving boundary leaves coverage unknown, so nothing is summarized", async () => {
+	const lost = (luna: TestModel) => [createUserEntry("original", "Original question"), createAssistantEntry("original_answer", [createTextBlock("Original answer", "final_answer")], luna)];
+	// Control: the whole branch is rebuilt from the root, in two ranges.
+	const whole = await recompactAfterNativeOnly(lost, []);
+	expect(whole.summaries).toHaveLength(2);
+	expect(whole.summaries[0]).toContain("Original answer");
+	expect(whole.again.compaction.details).toMatchObject({ textSummary: true });
+	// Truncated at the surviving boundary: `kept` reads as a root, but its parent is missing.
+	const truncated = await recompactAfterNativeOnly(lost, ["original", "original_answer"]);
+	expect(truncated.summaries).toHaveLength(0);
+	expect(truncated.again.compaction.summary).toBe(NATIVE_COMPACTION_FALLBACK_SUMMARY);
+	expect(truncated.again.compaction.details).toMatchObject({ textSummary: false, textSummaryReason: "coverage-unknown" });
+});
+
+test("re-compaction after a native-only checkpoint: a surviving earlier summary covers only what precedes its own kept boundary", async () => {
+	const prefix = (luna: TestModel) => [
+		createUserEntry("original", "Original question"), createAssistantEntry("original_answer", [createTextBlock("Original answer", "final_answer")], luna),
+		createUserEntry("earlier_kept", "Earlier kept question"), plainCheckpoint("plain", "earlier_kept"),
+		createUserEntry("missing", "A lost turn"), createAssistantEntry("partial", [createTextBlock("One surviving answer is not the whole window", "final_answer")], luna),
+	];
+	// What precedes the summary's kept boundary may be gone: the summary covers it.
+	const covered = await recompactAfterNativeOnly(prefix, ["original", "original_answer"]);
+	expect(covered.summaries).toHaveLength(2);
+	expect(covered.summaries[0]).toContain(EARLIER_SUMMARY);
+	expect(covered.summaries[0]).toContain("A lost turn");
+	expect(covered.again.compaction.details).toMatchObject({ textSummary: true });
+	// A turn after it is missing: nothing covers it.
+	const gap = await recompactAfterNativeOnly(prefix, ["original", "original_answer", "missing"]);
+	expect(gap.summaries).toHaveLength(0);
+	expect(gap.again.compaction.details).toMatchObject({ textSummary: false, textSummaryReason: "coverage-unknown" });
+});
+
+test("re-compaction after a native-only checkpoint: summaries and the surviving boundary alone are never transcript evidence", async () => {
+	const lost = () => createUserEntry("lost", "A lost turn");
+	for (const prefix of [
+		() => [lost(), plainCheckpoint("plain", "missing-original")],
+		() => [lost(), { type: "branch_summary", id: "summary", timestamp: nextTimestamp(), fromId: "abandoned", summary: "A surviving branch summary." } as never as TestSessionEntry],
+		() => [lost()],
+	]) {
+		const { again, summaries } = await recompactAfterNativeOnly(prefix, ["lost"]);
+		expect(summaries).toHaveLength(0);
+		expect(again.compaction.details).toMatchObject({ textSummary: false, textSummaryReason: "coverage-unknown" });
+	}
+	// A readable summary that kept nothing (Pi's sentinel: its own ID) covers everything before it.
+	const sentinel = await recompactAfterNativeOnly(() => [lost(), plainCheckpoint("plain", "plain")], ["lost"]);
+	expect(sentinel.summaries).toHaveLength(1);
+	expect(sentinel.summaries[0]).toContain(EARLIER_SUMMARY);
+	expect(sentinel.again.compaction.details).toMatchObject({ textSummary: true });
 });
 
 test("a pasted Pi summary frame is the person's message: it stays the newest user message and is kept beside the summary", async () => {

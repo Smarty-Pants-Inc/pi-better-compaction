@@ -9,7 +9,7 @@
  * same text as its summary, so Pi's next compaction updates it and any non-native continuation reads it.
  */
 import {
-	buildSessionContext,
+	buildSessionProjection,
 	SettingsManager,
 	type CompactionEntry,
 	type ExtensionContext,
@@ -52,7 +52,17 @@ export type GenerateCheckpointSummary = (args: {
 	 * already are the whole transcript.
 	 */
 	history?: readonly SessionEntry[];
+	/**
+	 * A masking build's hook over the final, effective messages: what the summary model would read, after Pi's
+	 * projection applied every edit and replacement (and the previous summary), masked in one request before
+	 * anything is sent. Undefined, or an answer of another shape: masking cannot be established, and no summary
+	 * is written (`SUMMARY_MASK_UNAVAILABLE`).
+	 */
+	mask?: (messages: AgentMessage[]) => AgentMessage[] | undefined;
 }) => Promise<CheckpointSummaryResult>;
+
+/** The summary was declined: the masking hook did not answer for the effective messages. */
+export const SUMMARY_MASK_UNAVAILABLE = "credential-guard-unavailable";
 
 /** At most this many native-only checkpoints are summarized again, one range each, before a new summary. */
 export const MAX_REBUILT_CHECKPOINTS = 3;
@@ -63,6 +73,13 @@ export const MAX_REBUILT_CHECKPOINTS = 3;
  * last readable summary and the ranges only opaque items covered would be lost. Instead: the last readable
  * summary (none: from the start of the branch) is updated with each range in turn, from the branch entries,
  * split at each native-only checkpoint's kept boundary, then with everything up to the leaf.
+ *
+ * The transcript is projected once, through Pi's projector over all of it, so a `context_edit` after a boundary
+ * still replaces or omits its target before it; the projected messages are then split by source entry, as replay
+ * splits them. Before the entries are relinked for the projector, their original links must prove the history:
+ * each entry's parent is the one before it, from the session root (`parentId: null`), or from the last readable
+ * summary's kept boundary, which that summary covers. Pi's `getBranch()` stops at a missing parent and returns
+ * the surviving suffix, which would otherwise read as a complete history.
  * `{ ok: true }` alone: the latest checkpoint is readable (or there is none), and Pi's projection covers it.
  * `{ ok: false }`: the ranges cannot be established from the branch.
  */
@@ -79,6 +96,7 @@ export function summaryCoverage(entries: readonly SessionEntry[]):
 		if (entry.type === "compaction" && hasPlainSummary(entry)) readable = i;
 	}
 	const positions = new Map(entries.map((entry, index) => [entry.id, index]));
+	if (positions.size !== entries.length) return { ok: false };
 	// Where a checkpoint's kept messages start; Pi's retain-none sentinel is the checkpoint's own ID.
 	const keptStart = (index: number) => {
 		const at = positions.get((entries[index] as CompactionEntry).firstKeptEntryId);
@@ -99,15 +117,26 @@ export function summaryCoverage(entries: readonly SessionEntry[]):
 	}
 	if (boundaries.length > MAX_REBUILT_CHECKPOINTS) return { ok: false };
 	const from = readable >= 0 ? keptStart(readable)! : 0;
-	const ranges: AgentMessage[][] = [];
-	for (const [at, end] of [...boundaries, entries.length].entries()) {
-		const start = at === 0 ? from : boundaries[at - 1]!;
-		const transcript = entries.slice(start, end).filter((entry) => entry.type !== "compaction");
-		// Pi's projector over just this range, linked root-to-leaf.
-		const messages = buildSessionContext(transcript.map((entry, index) => ({ ...entry, parentId: transcript[index - 1]?.id ?? null })) as SessionEntry[]).messages;
-		if (messages.length) ranges.push(messages);
+	// Original ancestry, before relinking: the session root, or the readable summary's kept boundary, then an
+	// unbroken parent chain to the leaf. A truncated branch (a missing parent) leaves coverage unknown.
+	if (readable < 0 && entries[0]?.parentId !== null) return { ok: false };
+	for (let at = from + 1; at < entries.length; at++) {
+		if (entries[at]!.parentId !== entries[at - 1]!.id) return { ok: false };
 	}
-	return { ok: true, rebuilt: true, previousSummary: readable >= 0 ? (entries[readable] as CompactionEntry).summary : undefined, ranges };
+	// One projection over the whole transcript, so edits reach targets across a boundary; split by source entry.
+	const transcript = entries.slice(from).filter((entry) => entry.type !== "compaction");
+	const projected = buildSessionProjection(transcript.map((entry, index) => ({ ...entry, parentId: transcript[index - 1]?.id ?? null })) as SessionEntry[]);
+	const ends = [...boundaries, entries.length];
+	const ranges: AgentMessage[][] = ends.map(() => []);
+	for (const { sourceEntry, messages } of projected.entries) {
+		const position = positions.get(sourceEntry.id);
+		if (position === undefined || position < from) return { ok: false };
+		ranges[ends.findIndex((end) => position < end)]!.push(...messages);
+	}
+	return {
+		ok: true, rebuilt: true, previousSummary: readable >= 0 ? (entries[readable] as CompactionEntry).summary : undefined,
+		ranges: ranges.filter((messages) => messages.length),
+	};
 }
 
 /** The summary as one Responses input item, serialized as Pi serializes its compaction summary message. */
@@ -175,6 +204,23 @@ export function createCheckpointSummaryGenerator(run: typeof runNativeFallbackCo
 				}))
 				: [preparation];
 			let summary = coverage.rebuilt ? coverage.previousSummary : preparation.previousSummary;
+			if (args.mask) {
+				// Everything the summary model reads, as finally projected, masked in one request before anything is sent.
+				const lists = steps.map((step) => step.messagesToSummarize);
+				const previous = summary === undefined ? [] : [{ role: "compactionSummary", summary, tokensBefore: 0, timestamp: 0 } as unknown as AgentMessage];
+				const flat = [...lists.flat(), ...previous];
+				const masked = flat.length ? args.mask(flat) : [];
+				if (!Array.isArray(masked) || masked.length !== flat.length) return { ok: false, reason: SUMMARY_MASK_UNAVAILABLE };
+				let at = 0;
+				for (const [index, list] of lists.entries()) {
+					steps[index] = { ...steps[index]!, messagesToSummarize: masked.slice(at, at += list.length) };
+				}
+				if (previous.length) {
+					const text = (masked[at] as { summary?: unknown } | undefined)?.summary;
+					if (typeof text !== "string") return { ok: false, reason: SUMMARY_MASK_UNAVAILABLE };
+					summary = text;
+				}
+			}
 			let last: Extract<Awaited<ReturnType<typeof run>>, { ok: true }> | undefined;
 			for (const step of steps) {
 				if (!step.messagesToSummarize.length) continue;
