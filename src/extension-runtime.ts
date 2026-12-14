@@ -326,13 +326,17 @@ function logCredentialGuardUnavailable(
 	notifyWarning(ctx, `no masking hook answered ${MASK_MESSAGES_EVENT}; nothing was sent, ${instead}`);
 }
 
-type MaskableEntry = { type: string; message?: unknown; content?: unknown; summary?: unknown };
+type MaskableEntry = { type: string; message?: unknown; content?: unknown; summary?: unknown; replacement?: { content?: unknown } | null };
 
 /** The model-visible text of an entry as a message, or undefined when the entry carries none. */
 function entryAsMessage(entry: SessionEntry): AgentMessage | undefined {
 	const e = entry as unknown as MaskableEntry;
 	if (e.type === "message" && e.message) return e.message as AgentMessage;
 	if (e.type === "custom_message") return { role: "custom", content: e.content } as unknown as AgentMessage;
+	// A replacement is model-visible text too: Pi's projection puts it in place of its target.
+	if (e.type === "context_edit" && e.replacement && e.replacement.content !== undefined) {
+		return { role: "custom", content: e.replacement.content } as unknown as AgentMessage;
+	}
 	if ((e.type === "compaction" || e.type === "branch_summary") && typeof e.summary === "string") {
 		return { role: e.type === "compaction" ? "compactionSummary" : "branchSummary", summary: e.summary } as unknown as AgentMessage;
 	}
@@ -340,7 +344,7 @@ function entryAsMessage(entry: SessionEntry): AgentMessage | undefined {
 }
 
 /**
- * Clones of the entries with every message, custom message and summary replaced by the
+ * Clones of the entries with every message, custom message, edit replacement and summary replaced by the
  * masking hook's answer, in one request. Ids, order and other fields are kept, so replay
  * checks see the same branch. Undefined when the hook did not answer.
  */
@@ -364,7 +368,9 @@ function maskBranchEntries(mask: MessageMasker, entries: readonly SessionEntry[]
 			? { ...entry, message: next }
 			: entry.type === "custom_message"
 				? { ...entry, content: next.content }
-				: { ...entry, summary: next.summary }) as unknown as SessionEntry;
+				: entry.type === "context_edit"
+					? { ...entry, replacement: { ...entry.replacement, content: next.content } }
+					: { ...entry, summary: next.summary }) as unknown as SessionEntry;
 	});
 	return out;
 }
@@ -645,6 +651,8 @@ async function runResponsesV2Compact(
 	const mask = maskerFor(state, ctx);
 	let maskedBranch: readonly SessionEntry[] | undefined;
 	let maskedMessages: AgentMessage[] | undefined;
+	// The messages the masked ones were made from, as Pi projected them: what the text summary reads, masked again.
+	let projectedMessages: AgentMessage[] | undefined;
 	// Whether the masking hook answered: the text summary reads masked clones only, never a raw stand-in.
 	let maskAnswered = false;
 	if (latestNativeCompaction.ok) {
@@ -655,6 +663,7 @@ async function runResponsesV2Compact(
 		const messages = latestNativeCompaction.reason === "affinity-retired"
 			? buildAffinityRetiredSessionMessages(branchEntries, runtime.currentModel)
 			: buildSessionMessages(ctx);
+		projectedMessages = messages;
 		const masked = mask(messages);
 		maskAnswered = !!masked;
 		maskedMessages = masked ?? (inline ? messages : undefined);
@@ -776,23 +785,27 @@ async function runResponsesV2Compact(
 	const summaryAbort = new AbortController();
 	const stopSummary = () => summaryAbort.abort();
 	event.signal.addEventListener("abort", stopSummary, { once: true });
-	// The summary reads the same masked clones the native request was built from: everything Pi shows (what it
-	// would summarize and what it would keep), its previous summary included. Without a masking answer (an inline
-	// checkpoint may send Pi's own request history instead) there is no summary. A latest checkpoint without a
-	// readable summary is rebuilt from the masked branch since the last readable one; an affinity-retired
-	// checkpoint's masked transcript already is the whole history.
+	// The summary reads the effective messages: everything Pi shows (what it would summarize and what it would
+	// keep), its previous summary included, as Pi's projection gives them, every edit and replacement applied. The
+	// generator masks them as finally projected, in one request, before anything is sent, and declines when the
+	// hook does not answer; a replacement is never masked as the entry it replaced. Without a masking answer for the
+	// native request (an inline checkpoint may send Pi's own request history instead) there is no summary. A latest
+	// checkpoint without a readable summary is rebuilt from the branch since the last readable one; an
+	// affinity-retired checkpoint's transcript already is the whole history.
 	const summaryMessages = maskAnswered
-		? maskedBranch ? collectLiveTailMessages(maskedBranch) : maskedMessages
+		? latestNativeCompaction.ok ? collectLiveTailMessages(branchEntries) : projectedMessages
 		: undefined;
-	const maskedPreviousSummary = (summaryMessages?.find((message) => message.role === "compactionSummary") as { summary?: string } | undefined)?.summary;
+	const previousSummary = (summaryMessages?.find((message) => message.role === "compactionSummary") as { summary?: string } | undefined)?.summary;
+	const retired = !latestNativeCompaction.ok && latestNativeCompaction.reason === "affinity-retired";
 	const requestSummary = () => !textSummary || !dependencies.generateCheckpointSummary ? undefined
 		: !summaryMessages ? Promise.resolve<TextSummaryOutcome>({ ok: false, reason: CREDENTIAL_GUARD_UNAVAILABLE })
 		: dependencies.generateCheckpointSummary({
 			ctx, event, signal: summaryAbort.signal,
 			config: textSummary.claimed ? { ...config, compactionModel: undefined } : config, branchEntries,
 			thinkingLevel: textSummary.thinkingLevel, sessionId: getSessionId(ctx),
-			inline: { messages: summaryMessages, previousSummary: maskedPreviousSummary },
-			...(maskedBranch ? { history: maskedBranch } : {}),
+			inline: { messages: summaryMessages, previousSummary },
+			...(retired ? {} : { history: branchEntries }),
+			mask: (messages) => mask(messages),
 		}).then((summary): TextSummaryOutcome => {
 			const { summary: text, ...record } = summary as { summary?: string };
 			writeDebugArtifact("compaction-event", {
