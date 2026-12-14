@@ -147,17 +147,19 @@ Selection is by API type, not provider — any OpenAI-compatible proxy speaking 
 
 ## Masking hook
 
-Before this package sends conversation messages to a model provider for compaction (the OpenAI Responses V1 and V2 requests, the Anthropic request, and the configured `compactionModel`), it offers them to a masking hook that other extensions can serve. It emits `credential-guard:mask:1` on `pi.events` with:
+Before this package sends conversation messages to a model provider (the OpenAI Responses compact and streamed compaction requests, the Anthropic request, the configured `compactionModel`, and a transcript rebuilt after a retired compaction), it offers them to a masking hook that other extensions can serve. It emits `credential-guard:mask:1` on `pi.events` with:
 
 ```ts
 { v: 1, sessionId: string | undefined, messages: AgentMessage[], result: null }
 ```
 
-A listener handles the event synchronously and sets `result` to an array of masked clones, one per message and in the same order (same `role`). The package builds the provider request from `result`, never from `messages`.
+A listener handles the event synchronously and sets `result` to an array of masked clones, one per message and in the same order (same `role`). The package builds the provider request from `result`, never from `messages`. Session entries are offered as messages too: message entries, custom messages, and compaction and branch summaries.
 
-If `result` is still `null` after the emit (no listener, a listener that does not answer, a throwing listener, or an answer of the wrong shape), the package sends nothing: it returns from `session_before_compact` without handling it, and Pi runs its own compaction. The same applies to the retired-affinity recompaction. Without a listener, the native OpenAI and Anthropic compaction and the `compactionModel` path are therefore inactive.
+If `result` is still `null` after the emit (no listener, a listener that does not answer, a throwing listener, or an answer of the wrong shape), the package sends nothing: it returns from `session_before_compact` without handling it, and Pi runs its own compaction. Without a listener, the native OpenAI and Anthropic compaction and the `compactionModel` path are therefore inactive.
 
-The event name is the exported constant `MASK_MESSAGES_EVENT` in `src/credential-guard.ts`.
+A listener that also masks Pi's own requests (through Pi's `context` event) changes what Pi sends after a native compaction. Before replaying a compacted window, the package compares Pi's request with the branch; when that comparison fails, it compares again with masked clones of the branch. The comparison is never sent.
+
+The event name is the exported constant `MASK_MESSAGES_EVENT` in `src/credential-guard.ts`. `test/credential-guard.e2e.test.ts` runs a real Pi with a masking extension and a recording endpoint.
 
 ## Debugging
 

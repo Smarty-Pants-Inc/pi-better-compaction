@@ -122,17 +122,19 @@ pi 触发压缩时（`session_before_compact`）：
 
 ## 掩码钩子
 
-在向模型提供商发送对话消息进行压缩之前（OpenAI Responses 的 V1 与 V2 请求、Anthropic 请求，以及配置的 `compactionModel`），本扩展会先把消息交给其他扩展可以提供的掩码钩子：在 `pi.events` 上发出 `credential-guard:mask:1` 事件，数据为：
+在向模型提供商发送对话消息之前（OpenAI Responses 的 compact 请求与流式压缩请求、Anthropic 请求、配置的 `compactionModel`，以及兼容性失效后从记录重建的请求），本扩展会先把消息交给其他扩展可以提供的掩码钩子：在 `pi.events` 上发出 `credential-guard:mask:1` 事件，数据为：
 
 ```ts
 { v: 1, sessionId: string | undefined, messages: AgentMessage[], result: null }
 ```
 
-监听方同步处理该事件，并把 `result` 设置为掩码后的克隆数组，数量和顺序与 `messages` 一致（`role` 相同）。提供商请求只使用 `result`，从不使用原始 `messages`。
+监听方同步处理该事件，并把 `result` 设置为掩码后的克隆数组，数量和顺序与 `messages` 一致（`role` 相同）。提供商请求只使用 `result`，从不使用原始 `messages`。会话条目也以消息形式交给钩子：消息条目、自定义消息，以及压缩摘要和分支摘要。
 
 如果发出事件后 `result` 仍为 `null`（没有监听方、监听方未应答、监听方抛出异常，或应答格式不正确），扩展不发送任何内容：直接从 `session_before_compact` 返回而不处理，由 Pi 执行自身的压缩。因此没有监听方时，OpenAI 与 Anthropic 的原生压缩以及 `compactionModel` 路径均不启用。
 
-事件名是 `src/credential-guard.ts` 中导出的常量 `MASK_MESSAGES_EVENT`。
+如果监听方同时通过 Pi 的 `context` 事件对 Pi 自身的请求做掩码，原生压缩之后 Pi 发送的内容会随之改变。重放压缩窗口之前，本扩展会把 Pi 的请求与分支对比；对比失败时，再与分支的掩码克隆对比一次。对比内容从不发送。
+
+事件名是 `src/credential-guard.ts` 中导出的常量 `MASK_MESSAGES_EVENT`。`test/credential-guard.e2e.test.ts` 用真实的 Pi、一个掩码扩展和一个记录请求的本地端点进行端到端测试。
 
 ## 调试
 

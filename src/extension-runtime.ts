@@ -92,6 +92,7 @@ import {
 	NATIVE_COMPACTION_STRATEGY_V2,
 	type ExtensionConfig,
 	type NativeCompactionDetails,
+	type NativeCompactionEntry,
 	type NativeCompactionIdentity,
 	type NativeCompactionRequestMeta,
 } from "./types";
@@ -289,6 +290,7 @@ function logCredentialGuardUnavailable(
 	ctx: ExtensionContext,
 	config: ExtensionConfig,
 	identity?: { provider?: string; api?: string; model?: string },
+	instead = "using pi's own compaction",
 ): void {
 	writeDebugArtifact(
 		"compaction-event",
@@ -301,7 +303,7 @@ function logCredentialGuardUnavailable(
 		config,
 		ctx,
 	);
-	notifyWarning(ctx, `no masking hook answered ${MASK_MESSAGES_EVENT}; nothing was sent, using pi's own compaction`);
+	notifyWarning(ctx, `no masking hook answered ${MASK_MESSAGES_EVENT}; nothing was sent, ${instead}`);
 }
 
 type MaskableEntry = { type: string; message?: unknown; content?: unknown; summary?: unknown };
@@ -1609,7 +1611,13 @@ async function handleBeforeProviderRequest(
 	const latestNativeCompactionEntry = latestNativeCompaction.entry;
 	// The gateway rejected this compaction's signed item: never inject it again.
 	if (isAffinityRetired(branchEntries, latestNativeCompactionEntry.id)) {
-		const safe = buildAffinitySafePayload(runtime.currentModel, payload, branchEntries, latestNativeCompactionEntry);
+		// A rebuild from the transcript is sent as is: build it from masked clones only.
+		const maskedEntries = maskBranchEntries(maskerFor(state, ctx), branchEntries);
+		if (!maskedEntries) logCredentialGuardUnavailable(ctx, config, runtime, "the request was blocked");
+		const safe = maskedEntries
+			? buildAffinitySafePayload(runtime.currentModel, payload, maskedEntries,
+				maskedEntries.find((entry) => entry.id === latestNativeCompactionEntry.id) as NativeCompactionEntry)
+			: { ok: false as const };
 		// Fail closed: Pi's payload carries only placeholder summaries, so abort before
 		// the SDK sends anything; the empty input holds no truncated history either.
 		const safePayload = safe.ok ? safe.payload : { ...payload, input: [] };
@@ -1631,12 +1639,24 @@ async function handleBeforeProviderRequest(
 		return safePayload;
 	}
 
-	const rewrite = rewriteResponsesPayloadWithNativeReplay({
+	let rewrite = rewriteResponsesPayloadWithNativeReplay({
 		model: runtime.currentModel,
 		payload,
 		branchEntries,
 		compactionEntry: latestNativeCompactionEntry,
 	});
+	if (!rewrite.ok && rewrite.reason === "expected-pi-replay-mismatch") {
+		// A masking extension may have changed Pi's request. The projection is only compared
+		// with Pi's request, never sent, so compare it with masked clones of the branch too.
+		const maskedEntries = maskBranchEntries(maskerFor(state, ctx), branchEntries);
+		const masked = maskedEntries && rewriteResponsesPayloadWithNativeReplay({
+			model: runtime.currentModel,
+			payload,
+			branchEntries: maskedEntries,
+			compactionEntry: latestNativeCompactionEntry,
+		});
+		if (masked?.ok) rewrite = masked;
+	}
 	if (!rewrite.ok) {
 		writeDebugArtifact(
 			"provider-request",
