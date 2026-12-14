@@ -295,6 +295,8 @@ function createContext(args: {
 	registryModels?: Array<{ provider: string; id: string }>;
 	authBaseUrl?: string;
 	sessionFile?: string;
+	/** The host's model stream; Pi's real provider code by default. */
+	streamSimple?: (model: never, context: never, options?: Record<string, unknown>) => unknown;
 } = {}) {
 	const branchEntries = args.branchEntries ?? [];
 	const model = args.model ?? defaultModel;
@@ -310,8 +312,8 @@ function createContext(args: {
 				(args.registryModels ?? []).find((entry) => entry.provider === provider && entry.id === modelId),
 			getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "sk-test-native-compaction", baseUrl: args.authBaseUrl }),
 			// The host's model stream: Pi's real provider code, with the host's request-time key.
-			streamSimple: (model: never, context: never, options?: Record<string, unknown>) =>
-				streamSimple(model, context, { ...options, apiKey: "sk-test-summary" }),
+			streamSimple: args.streamSimple ?? ((model: never, context: never, options?: Record<string, unknown>) =>
+				streamSimple(model, context, { ...options, apiKey: "sk-test-summary" })),
 		},
 		sessionManager: {
 			getBranch: () => branchEntries,
@@ -2557,6 +2559,7 @@ function summaryEndpoint(reply: { text: string } | { refusal: string }) {
 // compaction, run when the hook returns nothing, is Pi's real compact() through the host stream.
 async function compactFreshBranch(args: {
 	endpoint: ReturnType<typeof summaryEndpoint>; summarize: string[]; kept?: TestSessionEntry[]; mask?: (messages: unknown[]) => unknown[];
+	streamSimple?: Parameters<typeof createContext>[0]["streamSimple"];
 }) {
 	const model = { ...defaultModel, baseUrl: args.endpoint.baseUrl, contextWindow: 128_000, maxTokens: 32_000,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
@@ -2571,16 +2574,17 @@ async function compactFreshBranch(args: {
 		settings: { enabled: true, reserveTokens: 32_768, keepRecentTokens: 20_000 },
 	};
 	const signal = new AbortController().signal;
-	const ctx = createContext({ model, branchEntries: [...summarized, ...kept],
+	const ctx = createContext({ model, branchEntries: [...summarized, ...kept], streamSimple: args.streamSimple,
 		sessionFile: join(mkdtempSync(join(tmpdir(), "pbc-gate-")), "session.jsonl") });
 	type Compaction = { summary: string; details?: { strategy?: string; compactedWindow?: unknown[] } };
 	const result = await hooks.sessionBeforeCompact({ reason: "threshold", willRetry: false, signal, preparation }, ctx) as
 		{ compaction?: Compaction; cancel?: boolean } | undefined;
+	const sentByHook = args.endpoint.requests.length;
 	// The compaction Pi appends: the hook's, or (hook returned nothing) Pi's own summary.
 	const appended = result === undefined
 		? await piCompact(preparation as never, model as never, undefined, undefined, undefined, signal, undefined, ctx.modelRegistry.streamSimple as never) as Compaction
 		: result.compaction;
-	return { appended, hooks, sent: args.endpoint.requests.map(request => request.max_output_tokens) };
+	return { appended, hooks, result, sentByHook, sent: args.endpoint.requests.map(request => request.max_output_tokens) };
 }
 
 test("Pi's summary is used only when its request leaves room for the summary; otherwise native (S1)", async () => {
@@ -2648,6 +2652,53 @@ test("Pi's summary request carries the masking hook's clones", async () => {
 		expect(appended?.summary).toBe("## Goal\nKeep going.");
 		expect(JSON.stringify(endpoint.requests)).toContain("[withheld]");
 		expect(JSON.stringify(endpoint.requests)).not.toContain(secret);
+	} finally {
+		endpoint.stop();
+	}
+});
+
+test("a summary whose provider body was never seen is not accepted: the branch compacts natively", async () => {
+	const endpoint = summaryEndpoint({ text: "## Goal\nKeep going." });
+	try {
+		// A host stream that ignores the fetch option (another transport, or a provider of its own):
+		// a refusal in its reply could not be detected.
+		const { appended, hooks, sent } = await compactFreshBranch({ endpoint, summarize: ["Short history."],
+			streamSimple: (model, context, options) => {
+				const { fetch: _ignored, ...rest } = options ?? {};
+				return streamSimple(model, context, { ...rest, apiKey: "sk-test-summary" });
+			} });
+		expect(sent).toHaveLength(1);
+		expect(hooks.fallbackCalls.at(-1)?.outcome).toEqual({ ok: false, reason: "unchecked-summary" });
+		expect(appended?.details?.strategy).toBe(NATIVE_COMPACTION_STRATEGY_V2);
+		expect(hooks.v2CompactCalls).toHaveLength(1);
+	} finally {
+		endpoint.stop();
+	}
+});
+
+// The masking hook does not answer (no listener, or one that leaves the result unset).
+const unanswered = () => null as unknown as unknown[];
+
+test("an unanswered masking hook: the extension sends nothing for Pi's summary and Pi compacts on its own", async () => {
+	const endpoint = summaryEndpoint({ text: "## Goal\nKeep going." });
+	try {
+		const secret = "SECRET-abcdefghijklmnopqrstuvwx";
+		const { hooks, result, sentByHook } = await compactFreshBranch({ endpoint, summarize: [`The deploy key is ${secret}.`], mask: unanswered });
+		expect({ sentByHook, result }).toEqual({ sentByHook: 0, result: undefined });
+		expect(hooks.fallbackCalls.at(-1)?.outcome).toEqual({ ok: false, reason: "credential-guard-unavailable" });
+		expect(hooks.v2CompactCalls).toHaveLength(0);
+	} finally {
+		endpoint.stop();
+	}
+});
+
+test("an unanswered masking hook on an unsafe branch: nothing is sent and the compaction is cancelled", async () => {
+	const endpoint = summaryEndpoint({ text: "## Goal\nKeep going." });
+	try {
+		const prose = Array.from({ length: 40 }, () => "The review covered the plan, the risks and the open questions in plain words. ".repeat(155));
+		const { hooks, result, sentByHook } = await compactFreshBranch({ endpoint, summarize: prose, mask: unanswered });
+		expect({ sentByHook, result }).toEqual({ sentByHook: 0, result: { cancel: true } });
+		expect(hooks.v2CompactCalls).toHaveLength(0);
 	} finally {
 		endpoint.stop();
 	}
