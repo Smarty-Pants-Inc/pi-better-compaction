@@ -15,14 +15,23 @@
  * route store the tag in `details.baseUrl`; it is never used as a transport URL.
  *
  * A launch is managed when the launcher wrote its route mask beside Pi's agent
- * files, or when any binding (valid or not) was passed. A managed launch reads and
- * writes signed blocks only when exactly one current registration serves the
- * session and its binding matches the live model and broker. Every other managed
+ * files, when that file cannot be checked, or when any binding (valid or not) was
+ * passed. The launcher rewrites the mask for every launch, and it carries the
+ * launch's expected binding:
+ *
+ *   route-mask.json = { forms: [...], binding: { v: 1, provider, api, model, broker, tag } }
+ *
+ * A managed launch reads and writes signed blocks only when the mask's expected
+ * binding is valid, the registered binding equals it field for field, exactly one
+ * current registration serves the session, and that binding matches the live model
+ * and broker. A registered binding alone proves nothing: a stale generated
+ * registration at a recycled broker port names the old route. Every other managed
  * state disables signed reads and writes. Unmanaged launches keep URL matching.
  */
 
 import { createHash, createHmac } from "node:crypto";
-import { existsSync } from "node:fs";
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 
 export const ROUTE_TAG_PREFIX = "pbc-route/";
@@ -131,15 +140,59 @@ export function computeRouteTag(input: {
 	return `${ROUTE_TAG_PREFIX}v1/${createHmac("sha256", input.key).update(material).digest("hex")}`;
 }
 
-/** The launcher's binding-independent managed-route marker. */
-export function hasManagedRouteMarker(env: NodeJS.ProcessEnv = process.env): boolean {
-	const agentDir = env.PI_CODING_AGENT_DIR;
-	if (!agentDir) return false;
+/** Two bindings name the same launch route: every field is equal. */
+export function sameRouteBinding(a: RouteBinding, b: RouteBinding): boolean {
+	return a.v === b.v && a.provider === b.provider && a.api === b.api && a.model === b.model &&
+		a.broker === b.broker && a.tag === b.tag;
+}
+
+/**
+ * What the launcher's route mask says about this launch.
+ *
+ * - `absent`: no mask, so the launcher manages no route (unless a binding was passed).
+ * - `present`: a managed route, with the launch's expected binding as parsed
+ *   (`none` when the mask carries no binding, `invalid` when it is malformed).
+ * - `unreadable`: the mask could not be checked. Treated as managed with no
+ *   expected binding, never as unmanaged.
+ */
+export type RouteMask =
+	| { kind: "absent" }
+	| { kind: "present"; expected: ParsedRouteBinding }
+	| { kind: "unreadable" };
+
+/** Pi's agent directory, resolved as Pi resolves it. */
+function agentDir(env: NodeJS.ProcessEnv): string {
+	const configured = env.PI_CODING_AGENT_DIR;
+	if (!configured) return join(homedir(), ".pi", "agent");
+	if (configured === "~") return homedir();
+	return configured.startsWith("~/") ? join(homedir(), configured.slice(2)) : configured;
+}
+
+/** Read the launcher's per-launch route mask. Only a missing file means unmanaged. */
+export function readRouteMask(env: NodeJS.ProcessEnv = process.env): RouteMask {
+	let text: string;
 	try {
-		return existsSync(join(agentDir, ROUTE_MASK_FILE));
-	} catch {
-		return false;
+		text = readFileSync(join(agentDir(env), ROUTE_MASK_FILE), "utf8");
+	} catch (error) {
+		return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT" ? { kind: "absent" } : { kind: "unreadable" };
 	}
+	let mask: unknown;
+	try {
+		mask = JSON.parse(text);
+	} catch {
+		return { kind: "present", expected: { kind: "invalid" } };
+	}
+	if (!isRecord(mask)) return { kind: "present", expected: { kind: "invalid" } };
+	return { kind: "present", expected: parseRouteBinding(mask.binding) };
+}
+
+/**
+ * The URL without its userinfo (`user:password@`), so a credential in a
+ * configured base URL is never stored in a checkpoint or written to a log.
+ * Anything else in the string is kept as it was.
+ */
+export function withoutUserinfo(value: string): string {
+	return value.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#]*@/i, "$1");
 }
 
 /** First eight hex digits of SHA-256, for content-free correlation. */

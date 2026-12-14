@@ -13,16 +13,13 @@ import type {
 import { SettingsManager } from "@earendil-works/pi-coding-agent";
 import type { Message } from "@earendil-works/pi-ai";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { createHash } from "node:crypto";
 import {
 	ANTHROPIC_BLOCK_REJECTED_ENTRY,
 	ANTHROPIC_MESSAGE_ID,
 	ANTHROPIC_MESSAGES_API,
-	ANTHROPIC_TOOLS_ENTRY,
 	type AnthropicCompactionBlock,
 	type AnthropicReplay,
 	executeAnthropicCompaction,
-	findLatestToolsSnapshot,
 	getAnthropicTools,
 	hasCompactionBeta,
 	hasToolHistory,
@@ -37,12 +34,15 @@ import {
 	addRouteRegistration,
 	bindRegistrationSession,
 	countSessionRegistrations,
-	hasManagedRouteMarker,
 	isRouteTagLike,
+	readRouteMask,
 	removeRouteRegistration,
 	type RouteBinding,
+	type RouteMask,
 	type RouteRegistration,
+	sameRouteBinding,
 	sha8,
+	withoutUserinfo,
 } from "./route-binding";
 import { executeNativeCompaction } from "./compact-client";
 import { executeV2Compaction } from "./compact-client-v2";
@@ -107,8 +107,8 @@ export type ExtensionRuntimeDependencies = {
 	executeV2Compaction: typeof executeV2Compaction;
 	runNativeFallbackCompaction: typeof runNativeFallbackCompaction;
 	executeAnthropicCompaction: typeof executeAnthropicCompaction;
-	/** Whether the launcher manages this process's provider route; default: its route mask is present. */
-	isManagedRoute?: () => boolean;
+	/** The launcher's per-launch route mask; default: read beside Pi's agent files. */
+	readRouteMask?: () => RouteMask;
 };
 
 /** Custom session entry recording each Anthropic replay decision of a managed launch. Content-free. */
@@ -129,18 +129,15 @@ export type AnthropicReplayDecision = {
 	compactionEntryId: string | null;
 };
 
-type ToolInfoLike = { name: string; sourceInfo?: unknown; [key: string]: unknown };
-
 /** Per-registration state shared by the provider request and response hooks. */
 type RuntimeState = {
 	/** This registration in the process-wide registry, with the launcher's binding. */
 	registration?: RouteRegistration;
-	isManagedRoute?: () => boolean;
-	managed?: boolean;
+	/** Reads the launcher's route mask for this launch (once, on first use). */
+	readRouteMask?: () => RouteMask;
+	routeMask?: RouteMask;
 	/** Append a custom session entry (Pi's appendEntry). */
 	record?: (customType: string, data: unknown) => void;
-	getActiveTools?: () => string[] | undefined;
-	getAllTools?: () => ToolInfoLike[] | undefined;
 	pendingInline?: NativeCompactionDetails;
 	measuring?: boolean;
 	seenRequest?: boolean;
@@ -669,28 +666,34 @@ type AnthropicRoute =
 	| { ok: true; identity: NativeCompactionIdentity; binding?: RouteBinding }
 	| { ok: false; reason: string };
 
-function isManagedLaunch(state: RuntimeState): boolean {
-	if (state.managed === undefined) {
-		const bound = state.registration && state.registration.binding.kind !== "none";
-		let marker = false;
+function launchRouteMask(state: RuntimeState): RouteMask {
+	if (!state.routeMask) {
 		try {
-			marker = (state.isManagedRoute ?? hasManagedRouteMarker)();
+			state.routeMask = (state.readRouteMask ?? readRouteMask)();
 		} catch {
-			marker = false;
+			// A mask that cannot be checked never makes the launch unmanaged.
+			state.routeMask = { kind: "unreadable" };
 		}
-		state.managed = !!bound || marker;
 	}
-	return state.managed;
+	return state.routeMask;
+}
+
+function isManagedLaunch(state: RuntimeState): boolean {
+	const bound = !!state.registration && state.registration.binding.kind !== "none";
+	return bound || launchRouteMask(state).kind !== "absent";
 }
 
 /**
  * The identity a checkpoint is stored under and replayed by, or why there is none.
  *
- * - Unmanaged launch: the normalized base URL, as before.
- * - Managed launch: the binding's route tag, only when this is the one current
- *   registration for the session and the binding names the live model and broker.
- *   Any other managed state (no, invalid, stale or duplicate binding) gets no
- *   identity: no signed block is read or written.
+ * - Unmanaged launch (no route mask, no binding): the normalized base URL without
+ *   userinfo, as before.
+ * - Managed launch: the binding's route tag, only when the launcher's route mask
+ *   for this launch carries a valid expected binding, the registered binding equals
+ *   it, this is the one current registration for the session, and the binding names
+ *   the live model and broker. Any other managed state (an unreadable mask, no,
+ *   invalid, stale, unexpected or duplicate binding) gets no identity: no signed
+ *   block is read or written.
  */
 function resolveAnthropicRoute(ctx: ExtensionContext, state: RuntimeState): AnthropicRoute {
 	const model = ctx.model;
@@ -701,17 +704,21 @@ function resolveAnthropicRoute(ctx: ExtensionContext, state: RuntimeState): Anth
 	if (!isManagedLaunch(state)) {
 		// A configured URL in the tag namespace could otherwise equal a stored tag.
 		if (isRouteTagLike(baseUrl)) return { ok: false, reason: "not-routable" };
-		return { ok: true, identity: { provider: model.provider, api: model.api, model: model.id, baseUrl } };
+		return { ok: true, identity: { provider: model.provider, api: model.api, model: model.id, baseUrl: withoutUserinfo(baseUrl) } };
 	}
+	const mask = launchRouteMask(state);
+	if (mask.kind === "unreadable") return { ok: false, reason: "route-mask-unreadable" };
 	const registration = state.registration;
 	if (!registration || registration.binding.kind === "none") return { ok: false, reason: "no-binding" };
 	if (registration.binding.kind === "invalid") return { ok: false, reason: "invalid-binding" };
+	if (mask.kind !== "present" || mask.expected.kind !== "valid") return { ok: false, reason: "no-expected-binding" };
+	const binding = registration.binding.binding;
+	if (!sameRouteBinding(binding, mask.expected.binding)) return { ok: false, reason: "unexpected-binding" };
 	const sessionId = getSessionId(ctx) ?? "";
 	if (registration.sessionId === undefined) bindRegistrationSession(registration, sessionId);
 	if (registration.sessionId !== sessionId || countSessionRegistrations(sessionId) !== 1) {
 		return { ok: false, reason: "registration-count" };
 	}
-	const binding = registration.binding.binding;
 	if (model.provider !== binding.provider || model.api !== binding.api || model.id !== binding.model) {
 		return { ok: false, reason: "binding-model-mismatch" };
 	}
@@ -775,67 +782,11 @@ function recordReplayDecision(
 	} catch { /* A journal write failure must not change the request. */ }
 }
 
-function registryFingerprint(state: RuntimeState): string | undefined {
-	let tools: ToolInfoLike[] | undefined;
-	try {
-		tools = state.getAllTools?.();
-	} catch {
-		return undefined;
-	}
-	if (!Array.isArray(tools)) return undefined;
-	const definitions = tools
-		.map(({ sourceInfo: _sourceInfo, ...definition }) => definition)
-		.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-	return createHash("sha256").update(JSON.stringify(definitions)).digest("hex");
-}
-
-function activeToolNames(state: RuntimeState): string[] | undefined {
-	try {
-		const active = state.getActiveTools?.();
-		return Array.isArray(active) && active.every((name) => typeof name === "string") ? [...active] : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-function sameNames(a: readonly string[], b: readonly string[]): boolean {
-	return a.length === b.length && a.every((name, index) => name === b[index]);
-}
-
-/**
- * Keep the declarations of the latest live request in the session, so a
- * compaction before the first request of a later process can use them. Written
- * only when the declarations or what they were projected from change.
- */
-function snapshotAnthropicTools(payload: { model: string; tools?: unknown }, branchEntries: readonly SessionEntry[], state: RuntimeState): void {
-	if (!state.record || !Array.isArray(payload.tools)) return;
-	const active = activeToolNames(state);
-	const registry = registryFingerprint(state);
-	if (!active || !registry) return;
-	const latest = findLatestToolsSnapshot(branchEntries);
-	if (latest && latest.model === payload.model && latest.registry === registry && sameNames(latest.active, active) &&
-		JSON.stringify(latest.tools) === JSON.stringify(payload.tools)) return;
-	try {
-		state.record(ANTHROPIC_TOOLS_ENTRY, { v: 1, model: payload.model, active, registry, tools: structuredClone(payload.tools) });
-	} catch { /* Cold compaction then declines, as without a snapshot. */ }
-}
-
-/**
- * Tool declarations for a summary request with no live request in this process:
- * the session's latest snapshot, only while Pi would still project the same ones.
- */
-function coldAnthropicTools(
-	branchEntries: readonly SessionEntry[],
-	model: string,
-	state: RuntimeState,
-): { ok: true; tools: unknown[] } | { ok: false; reason: string } {
-	const snapshot = findLatestToolsSnapshot(branchEntries);
-	if (!snapshot) return { ok: false, reason: "no-tools-snapshot" };
-	if (snapshot.model !== model) return { ok: false, reason: "tools-snapshot-model" };
-	const active = activeToolNames(state);
-	if (!active || !sameNames(active, snapshot.active)) return { ok: false, reason: "active-tools-changed" };
-	if (registryFingerprint(state) !== snapshot.registry) return { ok: false, reason: "tool-definitions-changed" };
-	return { ok: true, tools: structuredClone(snapshot.tools) };
+/** A non-empty list of tool declarations, each a record with a name. */
+function isToolDeclarationList(value: unknown): value is unknown[] {
+	return Array.isArray(value) && value.length > 0 && value.every((tool) =>
+		!!tool && typeof tool === "object" && !Array.isArray(tool) &&
+		typeof (tool as { name?: unknown }).name === "string" && (tool as { name: string }).name.length > 0);
 }
 
 /**
@@ -851,12 +802,14 @@ async function runAnthropicCompact(
 	omitPriorReplay = false,
 ): Promise<ResponsesCompactOutcome> {
 	const branchEntries = ctx.sessionManager.getBranch();
+	// Whether a summary request carrying the compaction beta was handed to the transport.
+	let sentBeta = false;
 	const summarizeDecision = (
 		decision: AnthropicReplayDecision["decision"],
 		reason: string,
 		identity?: NativeCompactionIdentity,
 		extra: { block?: unknown; entryId?: string } = {},
-	) => recordReplayDecision(state, branchEntries, { path: "summarize", decision, reason, identity, beta: true, ...extra });
+	) => recordReplayDecision(state, branchEntries, { path: "summarize", decision, reason, identity, beta: sentBeta, ...extra });
 	const route = resolveAnthropicRoute(ctx, state);
 	if (!route.ok || !ctx.model) {
 		if (!route.ok && route.reason !== "not-anthropic") {
@@ -908,20 +861,20 @@ async function runAnthropicCompact(
 		Object.entries(auth.headers ?? {}).filter((header): header is [string, string] => header[1] !== null),
 	);
 
-	// Anthropic reads tool_use history only with declarations. Use the live
-	// request's, else the session's snapshot while Pi would project the same
-	// ones; never a guess. Without them, a history with tools is not sent.
-	let tools = getAnthropicTools(identity.model, getSessionId(ctx));
-	if (!tools) {
-		const cold = coldAnthropicTools(branchEntries, identity.model, state);
-		if (cold.ok) {
-			tools = cold.tools;
-		} else if (hasToolHistory(messages)) {
-			writeDebugArtifact("compaction-event", { event: "session_before_compact.anthropic-tools-unavailable", reason: cold.reason, ...identity }, config, ctx);
-			notifyWarning(ctx, `Anthropic server compaction skipped: the tool declarations for this history cannot be established (${cold.reason})`);
-			summarizeDecision("declined", "tools-unavailable", identity);
-			return { outcome: "failed" };
-		}
+	// Anthropic reads tool_use history only with declarations, and they must be
+	// the ones Pi projects now. Pi exposes them only through a live request, so
+	// only this process's latest request counts; a copy from an earlier process
+	// can be stale or incomplete. Without current, non-empty declarations a
+	// history with tool calls is not sent: a managed launch cancels (the
+	// launcher's guard then declines), an ordinary install falls back.
+	const live = getAnthropicTools(identity.model, getSessionId(ctx));
+	const tools = isToolDeclarationList(live) ? live : undefined;
+	if (!tools && hasToolHistory(messages)) {
+		const reason = live === undefined ? "no-live-declarations" : "invalid-declarations";
+		writeDebugArtifact("compaction-event", { event: "session_before_compact.anthropic-tools-unavailable", reason, ...identity }, config, ctx);
+		notifyWarning(ctx, `Anthropic server compaction skipped: this history has tool calls and no current tool declarations (${reason}); send a message first`);
+		summarizeDecision("declined", "tools-unavailable", identity);
+		return route.binding ? { outcome: "blocked" } : { outcome: "failed" };
 	}
 
 	let inserted: boolean | undefined;
@@ -939,6 +892,9 @@ async function runAnthropicCompact(
 		signal: event.signal,
 		onPriorReplay: (value) => {
 			inserted = value;
+		},
+		onRequest: (payload) => {
+			sentBeta = hasCompactionBeta(payload);
 		},
 	});
 	if (omitPriorReplay) {
@@ -1104,7 +1060,7 @@ async function handleSessionBeforeCompact(
 		if (anthropicOutcome.outcome === "success") {
 			return { compaction: anthropicOutcome.compaction };
 		}
-		if (anthropicOutcome.outcome === "aborted") {
+		if (anthropicOutcome.outcome === "aborted" || anthropicOutcome.outcome === "blocked") {
 			return { cancel: true };
 		}
 		// failed: fall through; the Responses branch declines and the fallback runs.
@@ -1221,7 +1177,6 @@ async function rewriteAnthropicRequest(
 	}
 	rememberAnthropicTools(payload, getSessionId(ctx));
 	const branchEntries = ctx.sessionManager.getBranch();
-	snapshotAnthropicTools(payload, branchEntries, state);
 
 	const decline = (reason: string, identity?: NativeCompactionIdentity, extra: { block?: unknown; entryId?: string } = {}) => {
 		recordReplayDecision(state, branchEntries, {
@@ -1752,16 +1707,14 @@ export function registerExtensionRuntime(
 ): void {
 	const host = pi as unknown as {
 		appendEntry?: (customType: string, data: unknown) => void;
-		getActiveTools?: () => string[];
-		getAllTools?: () => ToolInfoLike[];
 	};
+	// The route mask belongs to this launch's agent directory, as it was when Pi loaded the extension.
+	const launchEnv = { PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR };
 	const state: RuntimeState = {
 		getThinkingLevel: () => pi.getThinkingLevel?.(),
 		registration: addRouteRegistration(binding),
-		isManagedRoute: dependencies.isManagedRoute,
+		readRouteMask: dependencies.readRouteMask ?? (() => readRouteMask(launchEnv)),
 		record: typeof host.appendEntry === "function" ? (customType, data) => host.appendEntry!(customType, data) : undefined,
-		getActiveTools: typeof host.getActiveTools === "function" ? () => host.getActiveTools!() : undefined,
-		getAllTools: typeof host.getAllTools === "function" ? () => host.getAllTools!() : undefined,
 	};
 
 	pi.on("session_shutdown", () => {

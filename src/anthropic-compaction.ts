@@ -142,8 +142,9 @@ export function buildCompactionPayload(
 		return undefined;
 	}
 
-	// Without a usable prior block, Pi's text summary stays as ordinary input.
-	const replaced = options.priorReplay &&
+	// Without a usable prior block, Pi's text summary stays as ordinary input. The
+	// block goes only into a request for the model it was made with, as serialized.
+	const replaced = options.priorReplay && payload.model === options.priorReplay.entry.details.model &&
 		replaceSummaryWithBlock(payload, options.priorReplay.entry.summary, options.priorReplay.block);
 	if (options.priorReplay) options.onPriorReplay?.(!!replaced);
 	const next: AnthropicMessagesPayload = replaced || { ...payload };
@@ -377,44 +378,7 @@ export function resolveAnthropicReplayDecision(
 		: { ok: true, replay: { entry, block } };
 }
 
-// ── Cold tool declarations ──────────────────────────────────────────────
-
-/**
- * Session entry holding the tool declarations of the latest live Anthropic
- * request, with what they were projected from. A cold compaction (no live
- * request since this process started) reuses them only while the active tools,
- * in order, and every registered tool definition are unchanged, so Pi would
- * project the same declarations (order, overridden descriptions, hidden ones).
- */
-export const ANTHROPIC_TOOLS_ENTRY = "pi-better-compaction.anthropic-tools";
-
-export type AnthropicToolsSnapshot = {
-	v: 1;
-	model: string;
-	/** Active tool names, in Pi's order, when the request was made. */
-	active: string[];
-	/** SHA-256 over every registered tool definition (without source paths). */
-	registry: string;
-	/** The request's `tools`, exactly as sent. */
-	tools: unknown[];
-};
-
-export function isAnthropicToolsSnapshot(value: unknown): value is AnthropicToolsSnapshot {
-	return isRecord(value) && value.v === 1 && typeof value.model === "string" &&
-		Array.isArray(value.active) && value.active.every((name) => typeof name === "string") &&
-		typeof value.registry === "string" && /^[0-9a-f]{64}$/.test(value.registry) && Array.isArray(value.tools);
-}
-
-/** The latest tools snapshot on the branch, if any. */
-export function findLatestToolsSnapshot(branchEntries: readonly SessionEntry[]): AnthropicToolsSnapshot | undefined {
-	for (let index = branchEntries.length - 1; index >= 0; index--) {
-		const entry = branchEntries[index];
-		if (entry?.type === "custom" && entry.customType === ANTHROPIC_TOOLS_ENTRY) {
-			return isAnthropicToolsSnapshot(entry.data) ? entry.data : undefined;
-		}
-	}
-	return undefined;
-}
+// ── Tool history ────────────────────────────────────────────────────────
 
 /** True when Pi messages hold a tool call or a tool result, which Anthropic reads only with declarations. */
 export function hasToolHistory(messages: readonly AgentMessage[]): boolean {
@@ -449,6 +413,8 @@ export type ExecuteAnthropicCompactionOptions = {
 	signal?: AbortSignal;
 	/** Told, per request, whether priorReplay's block replaced Pi's summary. */
 	onPriorReplay?: (inserted: boolean) => void;
+	/** Told each summary request payload as it is handed to the transport. */
+	onRequest?: (payload: AnthropicMessagesPayload) => void;
 	/** Injectable for tests. */
 	complete?: CompleteSimple;
 };
@@ -505,6 +471,7 @@ async function requestAnthropicCompaction(
 					const next = buildCompactionPayload(payload, { ...options, omitThinking });
 					if (!next) throw new Error("unexpected Anthropic payload shape");
 					sentThinking = isRecord(next.thinking) && (next.thinking.type === "enabled" || next.thinking.type === "adaptive");
+					options.onRequest?.(next);
 					return next;
 				},
 			},

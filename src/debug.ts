@@ -18,6 +18,8 @@ const SENSITIVE_KEY_RE = /(authorization|api[-_]?key|token|secret|password|cooki
 const BEARER_RE = /\bBearer\s+[A-Za-z0-9._\-+/=]+/gi;
 const OPENAI_KEY_RE = /\bsk-[A-Za-z0-9\-_]+\b/g;
 const HEADER_TOKEN_RE = /\b(x-api-key|api-key|authorization)\b\s*[:=]\s*[^\s,;]+/gi;
+// The userinfo of a URL (scheme://user:password@host), wherever it appears in a string.
+const URL_USERINFO_RE = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#@]+@/gi;
 
 function ensureDir(dirPath: string) {
 	fs.mkdirSync(dirPath, { recursive: true });
@@ -47,7 +49,8 @@ function redactInlineSecrets(value: string, placeholder: string): string {
 	return value
 		.replace(BEARER_RE, `Bearer ${placeholder}`)
 		.replace(OPENAI_KEY_RE, placeholder)
-		.replace(HEADER_TOKEN_RE, (_match, key: string) => `${key}: ${placeholder}`);
+		.replace(HEADER_TOKEN_RE, (_match, key: string) => `${key}: ${placeholder}`)
+		.replace(URL_USERINFO_RE, `$1${placeholder}@`);
 }
 
 function shouldRedactKey(key: string): boolean {
