@@ -126,6 +126,31 @@ export function hasCompactionBeta(payload: Record<string, unknown>): boolean {
 	return Array.isArray(payload.betas) && payload.betas.includes(ANTHROPIC_COMPACTION_BETA);
 }
 
+/**
+ * The tool names the payload's history uses (`tool_use` blocks) that its `tools`
+ * do not declare with an input schema. Anthropic reads a tool call only against
+ * its declaration, so a summary request must declare every tool it shows.
+ * Compares wire names on both sides, as pi-ai serializes them.
+ */
+export function undeclaredToolUses(payload: AnthropicMessagesPayload): string[] {
+	const declared = new Set<string>();
+	if (Array.isArray(payload.tools)) {
+		for (const tool of payload.tools) {
+			if (isRecord(tool) && isNonEmptyString(tool.name) && isRecord(tool.input_schema)) declared.add(tool.name);
+		}
+	}
+	const missing = new Set<string>();
+	for (const message of payload.messages) {
+		if (!isRecord(message) || !Array.isArray(message.content)) continue;
+		for (const part of message.content) {
+			if (!isRecord(part) || part.type !== "tool_use") continue;
+			const name = typeof part.name === "string" ? part.name : "";
+			if (!declared.has(name)) missing.add(name);
+		}
+	}
+	return [...missing];
+}
+
 /** Turn Pi's serialized request into an on-demand summary request. */
 export function buildCompactionPayload(
 	payload: unknown,
@@ -260,26 +285,34 @@ export function parseAnthropicCompactionResponse(body: string): AnthropicCompact
 
 // ── Live request context ────────────────────────────────────────────────
 
-let lastTools: { model: string; sessionId?: string; tools: unknown[] } | undefined;
+/** The latest live request's tools, per session: one session never displaces another's. */
+const lastTools = new Map<string, { model: string; tools: unknown[] }>();
+/** Sessions remembered at once; the least recently used is forgotten first. */
+const MAX_TOOL_SESSIONS = 32;
 
 /**
- * Remember tools from the latest live request. Pi does not expose its tool
- * definitions to session_before_compact, and Anthropic needs them to read
- * tool_use blocks in the conversation to summarize.
+ * Remember tools from the latest live request of a session. Pi does not expose
+ * its tool definitions to session_before_compact, and Anthropic needs them to
+ * read tool_use blocks in the conversation to summarize.
  */
 export function rememberAnthropicTools(payload: AnthropicMessagesPayload, sessionId?: string): void {
-	lastTools = Array.isArray(payload.tools)
-		? { model: payload.model, sessionId, tools: structuredClone(payload.tools) }
-		: undefined;
+	const key = sessionId ?? "";
+	lastTools.delete(key);
+	if (!Array.isArray(payload.tools)) return;
+	lastTools.set(key, { model: payload.model, tools: structuredClone(payload.tools) });
+	if (lastTools.size > MAX_TOOL_SESSIONS) lastTools.delete(lastTools.keys().next().value as string);
 }
 
 export function getAnthropicTools(model: string, sessionId?: string): unknown[] | undefined {
-	if (!lastTools || lastTools.model !== model || lastTools.sessionId !== sessionId) return undefined;
-	return structuredClone(lastTools.tools);
+	const last = lastTools.get(sessionId ?? "");
+	if (!last || last.model !== model) return undefined;
+	return structuredClone(last.tools);
 }
 
-export function clearAnthropicTools(): void {
-	lastTools = undefined;
+/** Forget one session's tools, or every session's. */
+export function clearAnthropicTools(sessionId?: string): void {
+	if (sessionId === undefined) lastTools.clear();
+	else lastTools.delete(sessionId);
 }
 
 // ── Session state ───────────────────────────────────────────────────────
@@ -392,11 +425,18 @@ export function hasToolHistory(messages: readonly AgentMessage[]): boolean {
 
 // ── Summary request ─────────────────────────────────────────────────────
 
-export type AnthropicCompactionFailureReason = "aborted" | "request-failed" | "invalid-response";
+export type AnthropicCompactionFailureReason = "aborted" | "request-failed" | "invalid-response" | "tools-undeclared";
 
 export type AnthropicCompactionResult =
-	| { ok: true; block: AnthropicCompactionBlock; messageId?: string; retriedWithoutThinking?: true }
-	| { ok: false; reason: AnthropicCompactionFailureReason; status?: number; errorMessage?: string };
+	| {
+		ok: true;
+		block: AnthropicCompactionBlock;
+		messageId?: string;
+		/** The model id the summary request was serialized for, which made the block. */
+		model: string;
+		retriedWithoutThinking?: true;
+	}
+	| { ok: false; reason: AnthropicCompactionFailureReason; status?: number; errorMessage?: string; undeclaredTools?: string[] };
 
 export type ExecuteAnthropicCompactionOptions = {
 	model: Model<Api>;
@@ -413,7 +453,7 @@ export type ExecuteAnthropicCompactionOptions = {
 	signal?: AbortSignal;
 	/** Told, per request, whether priorReplay's block replaced Pi's summary. */
 	onPriorReplay?: (inserted: boolean) => void;
-	/** Told each summary request payload as it is handed to the transport. */
+	/** Told each summary request payload once the transport has sent it and a response came back. */
 	onRequest?: (payload: AnthropicMessagesPayload) => void;
 	/** Injectable for tests. */
 	complete?: CompleteSimple;
@@ -444,8 +484,16 @@ async function requestAnthropicCompaction(
 ): Promise<{ result: AnthropicCompactionResult; retryWithoutThinking?: boolean }> {
 	let captured: { status: number; body: string } | undefined;
 	let sentThinking = false;
+	// The payload built for this request, and whether the transport has sent it.
+	let built: AnthropicMessagesPayload | undefined;
+	let sent: AnthropicMessagesPayload | undefined;
+	let undeclared: string[] = [];
 	const captureFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
 		const response = await fetch(input, init);
+		if (built && !sent) {
+			sent = built;
+			options.onRequest?.(sent);
+		}
 		const body = await response.text();
 		captured = { status: response.status, body };
 		const headers = new Headers(response.headers);
@@ -470,19 +518,26 @@ async function requestAnthropicCompaction(
 				onPayload: (payload: unknown) => {
 					const next = buildCompactionPayload(payload, { ...options, omitThinking });
 					if (!next) throw new Error("unexpected Anthropic payload shape");
+					// Final check on what would be sent: every tool the history uses is declared.
+					undeclared = undeclaredToolUses(next);
+					if (undeclared.length > 0) throw new Error("summary request would use undeclared tools");
 					sentThinking = isRecord(next.thinking) && (next.thinking.type === "enabled" || next.thinking.type === "adaptive");
-					options.onRequest?.(next);
+					built = next;
 					return next;
 				},
 			},
 		);
 	} catch (error) {
+		if (undeclared.length > 0 && !sent) return { result: { ok: false, reason: "tools-undeclared", undeclaredTools: undeclared } };
 		if (options.signal?.aborted) return { result: { ok: false, reason: "aborted" } };
 		return {
 			result: { ok: false, reason: "request-failed", errorMessage: error instanceof Error ? error.message : String(error) },
 		};
 	}
 
+	if (undeclared.length > 0 && !sent) {
+		return { result: { ok: false, reason: "tools-undeclared", undeclaredTools: undeclared } };
+	}
 	if (options.signal?.aborted || result.stopReason === "aborted") {
 		return { result: { ok: false, reason: "aborted" } };
 	}
@@ -504,7 +559,7 @@ async function requestAnthropicCompaction(
 	const parsed = parseAnthropicCompactionResponse(captured.body);
 	return {
 		result: parsed.ok
-			? { ok: true, block: parsed.block, messageId: parsed.messageId }
+			? { ok: true, block: parsed.block, messageId: parsed.messageId, model: (sent ?? built)?.model ?? options.model.id }
 			: { ok: false, reason: "invalid-response", status: captured.status, errorMessage: parsed.errorMessage },
 	};
 }

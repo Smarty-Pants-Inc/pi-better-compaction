@@ -42,7 +42,7 @@ import {
 	type RouteRegistration,
 	sameRouteBinding,
 	sha8,
-	withoutUserinfo,
+	credentialFreeUrl,
 } from "./route-binding";
 import { executeNativeCompaction } from "./compact-client";
 import { executeV2Compaction } from "./compact-client-v2";
@@ -686,8 +686,8 @@ function isManagedLaunch(state: RuntimeState): boolean {
 /**
  * The identity a checkpoint is stored under and replayed by, or why there is none.
  *
- * - Unmanaged launch (no route mask, no binding): the normalized base URL without
- *   userinfo, as before.
+ * - Unmanaged launch (no route mask, no binding): the normalized base URL, with
+ *   any userinfo, query or fragment replaced by a hash of it (credentialFreeUrl).
  * - Managed launch: the binding's route tag, only when the launcher's route mask
  *   for this launch carries a valid expected binding, the registered binding equals
  *   it, this is the one current registration for the session, and the binding names
@@ -704,7 +704,7 @@ function resolveAnthropicRoute(ctx: ExtensionContext, state: RuntimeState): Anth
 	if (!isManagedLaunch(state)) {
 		// A configured URL in the tag namespace could otherwise equal a stored tag.
 		if (isRouteTagLike(baseUrl)) return { ok: false, reason: "not-routable" };
-		return { ok: true, identity: { provider: model.provider, api: model.api, model: model.id, baseUrl: withoutUserinfo(baseUrl) } };
+		return { ok: true, identity: { provider: model.provider, api: model.api, model: model.id, baseUrl: credentialFreeUrl(baseUrl) } };
 	}
 	const mask = launchRouteMask(state);
 	if (mask.kind === "unreadable") return { ok: false, reason: "route-mask-unreadable" };
@@ -802,7 +802,8 @@ async function runAnthropicCompact(
 	omitPriorReplay = false,
 ): Promise<ResponsesCompactOutcome> {
 	const branchEntries = ctx.sessionManager.getBranch();
-	// Whether a summary request carrying the compaction beta was handed to the transport.
+	// Whether a summary request was sent (the transport got a response), and whether it carried the beta.
+	let sentRequest = false;
 	let sentBeta = false;
 	const summarizeDecision = (
 		decision: AnthropicReplayDecision["decision"],
@@ -863,10 +864,12 @@ async function runAnthropicCompact(
 
 	// Anthropic reads tool_use history only with declarations, and they must be
 	// the ones Pi projects now. Pi exposes them only through a live request, so
-	// only this process's latest request counts; a copy from an earlier process
-	// can be stale or incomplete. Without current, non-empty declarations a
-	// history with tool calls is not sent: a managed launch cancels (the
-	// launcher's guard then declines), an ordinary install falls back.
+	// only this session's latest request in this process counts; a copy from an
+	// earlier process can be stale or incomplete. Without current, non-empty
+	// declarations a history with tool calls is not sent: a managed launch cancels
+	// (the launcher's guard then declines), an ordinary install falls back. The
+	// summary request itself is checked once more, as serialized: every tool its
+	// history uses must be declared with an input schema (executeAnthropicCompaction).
 	const live = getAnthropicTools(identity.model, getSessionId(ctx));
 	const tools = isToolDeclarationList(live) ? live : undefined;
 	if (!tools && hasToolHistory(messages)) {
@@ -894,18 +897,33 @@ async function runAnthropicCompact(
 			inserted = value;
 		},
 		onRequest: (payload) => {
+			sentRequest = true;
 			sentBeta = hasCompactionBeta(payload);
 		},
 	});
+	if (!result.ok && result.reason === "tools-undeclared") {
+		// Nothing was sent: the live declarations do not cover the summarized history.
+		writeDebugArtifact(
+			"compaction-event",
+			{ event: "session_before_compact.anthropic-tools-undeclared", undeclaredTools: result.undeclaredTools, ...identity },
+			config,
+			ctx,
+		);
+		notifyWarning(ctx, "Anthropic server compaction skipped: the current tool declarations do not cover every tool this history uses");
+		summarizeDecision("declined", "tools-undeclared", identity);
+		return route.binding ? { outcome: "blocked" } : { outcome: "failed" };
+	}
 	if (omitPriorReplay) {
 		summarizeDecision("declined", "omitted", identity);
 	} else if (!resolution?.ok) {
 		if (resolution) summarizeDecision("declined", resolution.reason, identity, { block: resolution.candidate, entryId: resolution.entryId });
 	} else {
 		const { entry, block } = resolution.replay;
+		// Inserted counts only when the request carrying the block was sent.
+		const sentInserted = inserted === true && sentRequest;
 		summarizeDecision(
-			inserted ? "inserted" : "declined",
-			inserted ? "ok" : inserted === false ? "leading-summary-mismatch" : "not-sent",
+			sentInserted ? "inserted" : "declined",
+			sentInserted ? "ok" : inserted === false ? "leading-summary-mismatch" : "not-sent",
 			identity,
 			{ block, entryId: entry.id },
 		);
@@ -939,9 +957,11 @@ async function runAnthropicCompact(
 		notifyWarning(ctx, "Anthropic server compaction returned no valid message id; using fallback compaction");
 		return { outcome: "failed" };
 	}
+	// The block belongs to the model the request was serialized for, which may not be the live model.
+	const made = { ...identity, model: result.model };
 	const details = createNativeCompactionDetails(
 		{
-			...identity,
+			...made,
 			compactedWindow: [result.block],
 			compactResponseId: messageId,
 			requestMeta: buildCompactionRequestMeta(event),
@@ -952,7 +972,7 @@ async function runAnthropicCompact(
 		"compaction-event",
 		{
 			event: "session_before_compact.anthropic-compact-success",
-			...identity,
+			...made,
 			compactResponseId: messageId,
 			priorBlockReplayed: inserted === true,
 			retriedWithoutThinking: Boolean(result.retriedWithoutThinking),

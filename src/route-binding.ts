@@ -187,12 +187,22 @@ export function readRouteMask(env: NodeJS.ProcessEnv = process.env): RouteMask {
 }
 
 /**
- * The URL without its userinfo (`user:password@`), so a credential in a
- * configured base URL is never stored in a checkpoint or written to a log.
- * Anything else in the string is kept as it was.
+ * A base URL as an identity that holds no credential: the userinfo
+ * (`user:password@`, up to the last `@` of the authority), the query and the
+ * fragment are removed. When anything was removed, a hash of it is appended
+ * (`#pbc-cred-<16 hex>`), so two URLs that differ only there stay two identities.
+ * A URL without any of these parts is returned exactly as it was.
  */
-export function withoutUserinfo(value: string): string {
-	return value.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#]*@/i, "$1");
+export function credentialFreeUrl(value: string): string {
+	const match = /^([a-z][a-z0-9+.-]*:\/\/)([^/?#]*)([^?#]*)([?#].*)?$/is.exec(value);
+	if (!match) return value;
+	const [, scheme, authority, path, tail = ""] = match as unknown as [string, string, string, string, string | undefined];
+	const at = authority.lastIndexOf("@");
+	const userinfo = at >= 0 ? authority.slice(0, at + 1) : "";
+	if (!userinfo && !tail) return value;
+	const host = authority.slice(at + 1);
+	const removed = createHash("sha256").update(JSON.stringify([scheme + host + path, userinfo, tail])).digest("hex").slice(0, 16);
+	return `${scheme}${host}${path}#pbc-cred-${removed}`;
 }
 
 /** First eight hex digits of SHA-256, for content-free correlation. */

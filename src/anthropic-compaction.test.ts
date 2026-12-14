@@ -132,7 +132,7 @@ function turnEnd(errorMessage: string) {
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
 
-function harness(anthropicResult: Record<string, unknown> = { ok: true, block: BLOCK, messageId: "msg_1" }) {
+function harness(anthropicResult: Record<string, unknown> = { ok: true, block: BLOCK, messageId: "msg_1", model: "claude-opus-5-5" }) {
 	const handlers = new Map<string, Handler>();
 	const anthropicCalls: Array<Record<string, unknown>> = [];
 	const fallbackCalls: unknown[] = [];
@@ -294,7 +294,7 @@ describe("executeAnthropicCompaction", () => {
 					return { stopReason: "error", errorMessage: "Unhandled stop reason: compaction" };
 				}) as never,
 			});
-			expect(result).toEqual({ ok: true, block: BLOCK, messageId: "msg_1" });
+			expect(result).toEqual({ ok: true, block: BLOCK, messageId: "msg_1", model: "claude-opus-5-5" });
 			expect(sentBody?.compaction).toEqual({ type: "summarize" });
 			expect(sentBody?.betas).toEqual([ANTHROPIC_COMPACTION_BETA]);
 		} finally {
@@ -379,7 +379,7 @@ describe("executeAnthropicCompaction with a gateway that injects context_managem
 		const { result, sent } = await withGateway(() =>
 			executeAnthropicCompaction({ ...base, complete: fakeComplete(source) }),
 		);
-		expect(result).toEqual({ ok: true, block: BLOCK, messageId: "msg_1", retriedWithoutThinking: true });
+		expect(result).toEqual({ ok: true, block: BLOCK, messageId: "msg_1", model: "claude-opus-5-5", retriedWithoutThinking: true });
 		expect(sent).toHaveLength(2);
 		expect(sent[0]!.thinking).toEqual(THINKING);
 		expect(sent[1]!.thinking).toBeUndefined();
@@ -551,7 +551,7 @@ describe("runtime", () => {
 
 	test("Anthropic affinity 409 recompacts the plain summary without the retired block and resends once", async () => {
 		const fresh = { ...BLOCK, signature: "sig-current-account" };
-		const h = harness({ ok: true, block: fresh, messageId: "msg_fresh" });
+		const h = harness({ ok: true, block: fresh, messageId: "msg_fresh", model: "claude-opus-5-5" });
 		const branch: unknown[] = [userEntry("kept", "kept"), anthropicCompactionEntry("c1", "kept"), userEntry("u2", "next question")];
 		await h.call("before_provider_request", { payload: piPayload() }, h.context(opus, branch));
 		branch.push({ type: "message", id: "a1", message: rejectedTurn(AFFINITY_409) });

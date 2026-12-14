@@ -6,7 +6,8 @@
  * Every case is one of two kinds, named in its title:
  * - `RED <id>`: a caught failure. It fails on the tree it names, at the symptom
  *   it names, and passes here. `P4` is the recorded restart fault on the base
- *   b7990646; `F1`–`F5` are review findings on 66927b80.
+ *   b7990646; `F1`–`F5` are review findings on 66927b80, and `G1`–`G5` review
+ *   findings on 26dca55b.
  * - `guard`: a never-OK property (a wrong-route replay, a malformed identity, a
  *   lost tail, a credential in a record). It need not fail on an older tree.
  *
@@ -434,7 +435,7 @@ describe("R0: a managed launch never replays a block it cannot prove was made on
 		expect(carriesBlock(gateway.bodies[0]!, tagged)).toBe(false);
 	});
 
-	test("RED P4/R0 (b7990646: the block is sent): two registrations for one session read and write nothing", async () => {
+	test("RED P4/R0 (b7990646: an unexpected summary request is sent): two registrations for one session read and write nothing", async () => {
 		const { branch } = legacySession();
 		const tagged = block("Made on upstream B.", "sig-tag-B");
 		const after = userEntry("after");
@@ -611,6 +612,21 @@ test("RED F3 (66927b80: the block is inserted): a summary request serialized for
 	expect(carriesBlock(gateway.bodies[0]!, stored)).toBe(false);
 });
 
+test("RED G3 (26dca55b: the preview model's block is stored under the live model): a summary serialized for another model is stored under that model", async () => {
+	const kept = userEntry("kept");
+	const stored = block("Prior summary.", "sig-g3-prior");
+	const fresh = userEntry("new");
+	const branch: Entry[] = [kept, checkpoint(TAG_A, stored, kept.id), fresh];
+	const made = block("Made by the preview model.", "sig-g3-preview");
+	gateway.replies.push({ id: "msg_preview", block: made });
+	const h = open({ broker: BROKER_X, binding: bindingFor(BROKER_X, TAG_A), branch, execute: executeVia("claude-opus-5-5-preview") });
+	await h.start();
+	await h.compact([fresh.message], fresh.id);
+	expect(gateway.bodies).toHaveLength(1);
+	expect(branch.at(-1)!.details.model).toBe("claude-opus-5-5-preview");
+	expect(carriesBlock(await h.request(piRequest(made.content)), made)).toBe(false);
+});
+
 // ── F4: a credential in an unmanaged base URL ───────────────────────────
 describe("F4: URL userinfo is neither stored nor logged", () => {
 	const SECRET_URL = "https://alice:pa55-secret@dev1.example.net";
@@ -623,7 +639,47 @@ describe("F4: URL userinfo is neither stored nor logged", () => {
 		await h.compact([u1.message], kept.id);
 		expect(compactions(branch)).toHaveLength(1);
 		expect(JSON.stringify(branch)).not.toContain("pa55-secret");
-		expect(branch.at(-1)!.details.baseUrl).toBe("https://dev1.example.net");
+		expect(branch.at(-1)!.details.baseUrl).toMatch(/^https:\/\/dev1\.example\.net(#pbc-cred-[0-9a-f]{16})?$/);
+	});
+
+	test("RED G4a (26dca55b: one identity for two users): URLs that differ only in userinfo do not share a block", async () => {
+		const u1 = userEntry("first");
+		const kept = userEntry("kept");
+		const branch: Entry[] = [u1, kept];
+		const alices = block("Alice's summary.", "sig-g4-alice");
+		gateway.replies.push({ id: "msg_alice", block: alices });
+		const alice = open({ broker: SECRET_URL, mask: "unmanaged", branch });
+		await alice.compact([u1.message], kept.id);
+		expect(compactions(branch)).toHaveLength(1);
+		expect(carriesBlock(await alice.request(piRequest(alices.content)), alices)).toBe(true);
+		const bob = open({ broker: "https://bob:b0b-secret@dev1.example.net", mask: "unmanaged", branch });
+		expect(carriesBlock(await bob.request(piRequest(alices.content)), alices)).toBe(false);
+	});
+
+	test("RED G4b (26dca55b: the query credential is stored): an unmanaged checkpoint stores no query credential", async () => {
+		const u1 = userEntry("first");
+		const kept = userEntry("kept");
+		const branch: Entry[] = [u1, kept];
+		const made = block("Made with key one.", "sig-g4-key1");
+		gateway.replies.push({ id: "msg_key1", block: made });
+		const h = open({ broker: "https://dev1.example.net/v1?api_key=q-secret-1", mask: "unmanaged", branch });
+		await h.compact([u1.message], kept.id);
+		expect(compactions(branch)).toHaveLength(1);
+		expect(JSON.stringify(branch)).not.toContain("q-secret-1");
+		expect(branch.at(-1)!.details.baseUrl).toMatch(/^https:\/\/dev1\.example\.net\/v1#pbc-cred-[0-9a-f]{16}$/);
+		// Still one identity per URL: the same key replays, another key does not.
+		expect(carriesBlock(await h.request(piRequest(made.content)), made)).toBe(true);
+		const other = open({ broker: "https://dev1.example.net/v1?api_key=q-secret-2", mask: "unmanaged", branch });
+		expect(carriesBlock(await other.request(piRequest(made.content)), made)).toBe(false);
+	});
+
+	test("RED G4c (26dca55b: the password after a raw '@' is written): debug output redacts the whole userinfo and query credentials", () => {
+		const raw = "https://alice:p@ss-w0rd@dev1.example.net/v1?api_key=q-secret&x=1";
+		const redacted = JSON.stringify(redactValue({ baseUrl: raw, note: `failed at ${raw}` }));
+		expect(redacted).not.toContain("ss-w0rd");
+		expect(redacted).not.toContain("q-secret");
+		expect(redacted).toContain("dev1.example.net/v1");
+		expect(redacted).toContain("x=1");
 	});
 
 	test("RED F4b (66927b80: the password is written): debug output redacts URL userinfo", () => {
@@ -666,6 +722,29 @@ describe("replay decision records", () => {
 		const summarize = decisions(branch).filter((d) => d.path === "summarize");
 		expect(summarize).toHaveLength(1);
 		expect(summarize[0]).toMatchObject({ decision: "declined", beta: false });
+	});
+
+	test("RED G5 (26dca55b: beta true): a summary request built but never sent records beta false", async () => {
+		const kept = userEntry("kept");
+		const stored = block("Made on A.", "sig-g5");
+		const fresh = userEntry("new");
+		const branch: Entry[] = [kept, checkpoint(TAG_A, stored, kept.id), fresh];
+		// pi-ai builds the payload, then fails before the transport is called.
+		const failBeforeFetch: typeof executeAnthropicCompaction = (options) => executeAnthropicCompaction({
+			...options,
+			complete: (async (model: { id: string }, context: { messages: Array<Record<string, any>> }, completeOptions: Record<string, any>) => {
+				completeOptions.onPayload(piLikePayload(model, context), model);
+				throw new Error("client setup failed");
+			}) as never,
+		});
+		const h = open({ broker: BROKER_X, binding: bindingFor(BROKER_X, TAG_A), branch, execute: failBeforeFetch });
+		await h.start();
+		await h.compact([fresh.message], fresh.id);
+		expect(gateway.bodies).toHaveLength(0);
+		const summarize = decisions(branch).filter((d) => d.path === "summarize");
+		expect(summarize).toHaveLength(1);
+		expect(summarize[0]).toMatchObject({ beta: false });
+		expect(summarize[0]).toMatchObject({ decision: "declined", reason: "not-sent" });
 	});
 });
 
@@ -748,6 +827,64 @@ describe("F2: a summary with tool history needs this process's current declarati
 		await earlierLaunch(branch, wireTools.filter((tool) => tool.name !== "read"));
 		await coldCompact(branch, summarize, kept);
 		expect(gateway.bodies).toHaveLength(0);
+	});
+
+	test("RED G2a (26dca55b: sent without `read`): live declarations that lack a used tool are not sent; managed cancels", async () => {
+		const { branch, summarize, kept } = toolSession();
+		const h = open({ broker: BROKER_X, binding: bindingFor(BROKER_X, TAG_A), branch, tools });
+		await h.start();
+		await h.request({ ...piRequest("x"), tools: wireTools.filter((tool) => tool.name !== "read") });
+		const outcome = await h.compact(summarize, kept.id);
+		expect(gateway.bodies).toHaveLength(0);
+		expect(outcome?.cancel).toBe(true);
+		expect(h.fallbackCalls).toHaveLength(0);
+		expect(compactions(branch)).toHaveLength(0);
+	});
+
+	test("RED G2b (26dca55b: sent with a schema-less `read`): a used tool declared without an input schema is not sent", async () => {
+		const { branch, summarize, kept } = toolSession();
+		const h = open({ broker: BROKER_X, binding: bindingFor(BROKER_X, TAG_A), branch, tools });
+		await h.start();
+		await h.request({ ...piRequest("x"), tools: [{ name: "read" }, wireTools[1]] });
+		const outcome = await h.compact(summarize, kept.id);
+		expect(gateway.bodies).toHaveLength(0);
+		expect(outcome?.cancel).toBe(true);
+	});
+
+	test("RED G2c (26dca55b: sent without `read`): unmanaged, incomplete live declarations fall back", async () => {
+		const { branch, summarize, kept } = toolSession();
+		const h = open({ broker: "https://dev1.example.net", mask: "unmanaged", branch, tools });
+		await h.request({ ...piRequest("x"), tools: wireTools.filter((tool) => tool.name !== "read") });
+		const outcome = await h.compact(summarize, kept.id);
+		expect(gateway.bodies).toHaveLength(0);
+		expect(outcome?.cancel).toBeUndefined();
+		expect(h.fallbackCalls).toHaveLength(1);
+	});
+
+	test("guard: live declarations that cover the history are sent with the summary", async () => {
+		const { branch, summarize, kept } = toolSession();
+		const h = open({ broker: BROKER_X, binding: bindingFor(BROKER_X, TAG_A), branch, tools });
+		await h.start();
+		await h.request({ ...piRequest("x"), tools: wireTools });
+		await h.compact(summarize, kept.id);
+		expect(gateway.bodies).toHaveLength(1);
+		expect(gateway.bodies[0]!.tools).toEqual(wireTools);
+		expect(compactions(branch)).toHaveLength(1);
+	});
+
+	test("RED G1 (26dca55b: session A cancels): another session's live request does not displace this session's declarations", async () => {
+		const a = toolSession();
+		const b = toolSession();
+		const sessionA = open({ broker: BROKER_X, binding: bindingFor(BROKER_X, TAG_A), branch: a.branch, tools, session: "session-a" });
+		const sessionB = open({ broker: BROKER_Y, binding: bindingFor(BROKER_Y, TAG_A), branch: b.branch, tools, session: "session-b" });
+		await sessionA.start();
+		await sessionB.start();
+		await sessionA.request({ ...piRequest("x"), tools: wireTools });
+		await sessionB.request({ ...piRequest("x"), tools: wireTools.filter((tool) => tool.name !== "read") });
+		const outcome = await sessionA.compact(a.summarize, a.kept.id);
+		expect(outcome?.cancel).toBeUndefined();
+		expect(gateway.bodies).toHaveLength(1);
+		expect(gateway.bodies[0]!.tools).toEqual(wireTools);
 	});
 
 	test("RED F2d (66927b80: sent with tools omitted): a live request with an empty tools list does not stand for the tools", async () => {
