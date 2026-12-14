@@ -203,7 +203,7 @@ export function driverShowsStoppedReplies(): boolean {
 	return driverProjection !== undefined;
 }
 
-/** Tests only: forget an announcement. */
+/** Forget the announcement when a session ends; the driver announces again at the next session start. */
 export function clearStoppedReplyProjection(): void {
 	driverProjection = undefined;
 }

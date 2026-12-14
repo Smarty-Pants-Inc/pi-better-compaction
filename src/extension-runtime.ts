@@ -11,7 +11,7 @@ import type {
 	TurnEndEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { SettingsManager } from "@earendil-works/pi-coding-agent";
-import type { Message } from "@earendil-works/pi-ai";
+import type { Message, OpenAIResponsesCompat } from "@earendil-works/pi-ai";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import {
 	ANTHROPIC_BLOCK_REJECTED_ENTRY,
@@ -43,11 +43,10 @@ import { findLatestCompactionEntry, resolveLatestNativeCompactionEntry } from ".
 import { runNativeFallbackCompaction } from "./native-fallback";
 import {
 	alignPrunedInput,
-	collectLiveTailMessages,
 	extractFreshAuthoritativePreamble,
-	liveTailStartMessageIndex,
 	rewriteResponsesPayloadWithNativeReplay,
 	serializeLiveTailToResponsesInput,
+	serializeNativeReplayTail,
 } from "./payload-rewrite";
 import { getCompactionRequestExtras, getHistoryProjection, rememberRequestContext } from "./request-context-cache";
 import { compactFittingPrefix, estimateInput, InputBoundary, inputLimit, refusedBeforeOutput, sizeRequest } from "./fitting-prefix";
@@ -59,7 +58,7 @@ import {
 	resolveNativeCompactionEnvironment,
 	type NativeCompactionRuntime,
 } from "./runtime";
-import { acceptStoppedReplyProjection, serializeMessagesToCompactRequest, serializeMessagesToResponsesInput, STOPPED_REPLY_PROJECTION_EVENT, type NativeCompactionRequestBody, type ResponsesInputItem } from "./serializer";
+import { acceptStoppedReplyProjection, clearStoppedReplyProjection, serializeMessagesToCompactRequest, serializeMessagesToResponsesInput, STOPPED_REPLY_PROJECTION_EVENT, type NativeCompactionRequestBody, type ResponsesInputItem } from "./serializer";
 import {
 	ANTHROPIC_COMPACTION_STRATEGY,
 	createNativeCompactionDetails,
@@ -446,19 +445,20 @@ async function runResponsesV2Compact(
 		starts = new Map<number, Message>();
 		if (latestNativeCompaction.ok) {
 			requestSource = "latest-native-replay";
-			const { entry, index } = latestNativeCompaction;
-			const from = entry.details.keepResponse ? branchEntries.findIndex(item => item.id === entry.firstKeptEntryId) : index + 1;
-			if (from < 0) throw new InputBoundary();
-			const live = collectLiveTailMessages(branchEntries.slice(from).filter(item => item.id !== entry.id));
-			// Number the tail's unsigned replies as Pi does over the whole projected history.
-			const startMessageIndex = liveTailStartMessageIndex({
-				model: runtime.currentModel, branchEntries, compactionEntry: entry, compactionIndex: index, grammarTools, stoppedReplies,
+			const { entry } = latestNativeCompaction;
+			// The live tail from the same whole-history projection replay verifies, numbered as Pi numbers it.
+			// Pi keeps section updates in place only when the model takes mid-conversation system messages
+			// (pi-ai openai-responses getCompat); otherwise it folds them into the leading prompt.
+			const compat = runtime.currentModel.compat as OpenAIResponsesCompat | undefined;
+			const tail = serializeNativeReplayTail({
+				model: runtime.currentModel, branchEntries, compactionEntry: entry, grammarTools, stoppedReplies,
+				sectionUpdates: !!inline && compat?.supportsMidConvoSystemMessages === true, messageStarts: starts,
 			});
-			// Inline, the live history holds Pi's section-update developer items: emit them as replay does.
-			const tail = serializeMessagesToResponsesInput(runtime.currentModel, live, {
-				messageStarts: starts, grammarTools, stoppedReplies, startMessageIndex,
-				...(inline ? { sectionUpdates: new Map() } : {}),
-			});
+			// The checkpoint's boundary or first kept entry is gone: never send an unverifiable inline history.
+			if (!tail) {
+				if (inline) throw new InputBoundary();
+				return undefined;
+			}
 			const previous = cloneOpaqueWindow(entry.details.compactedWindow) as ResponsesInputItem[];
 			starts = new Map([...starts].map(([i, message]) => [previous.length + i, message]));
 			return { model: runtime.currentModel.id, input: [...previous, ...tail], instructions };
@@ -1527,6 +1527,9 @@ export function registerExtensionRuntime(
 	pi.events?.on?.("pi:private-native-compaction:v1", offer);
 	// The Paperclip Pi driver announces how it shows aborted replies.
 	pi.events?.on?.(STOPPED_REPLY_PROJECTION_EVENT, acceptStoppedReplyProjection);
+	// Per session: the driver announces again at every session start (and at load), so a session never inherits
+	// a projection from an earlier session's extensions.
+	pi.on("session_shutdown", () => clearStoppedReplyProjection());
 	pi.events?.on?.("pi:native-overflow-eligible:v1", offer);
 	pi.on("session_before_compact", async (event, ctx) => {
 		const claimed = claims.get(event.signal);

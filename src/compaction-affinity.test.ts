@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { buildSessionContext } from "@earendil-works/pi-coding-agent";
 import { buildAffinityRetiredSessionMessages, buildAffinitySafePayload, canUseAffinityPlainSummary, COMPACTION_AFFINITY_RETIRED_ENTRY, isAffinityRebuildComplete, isCompactionAffinityMissing } from "./compaction-affinity";
 import { registerExtensionRuntime } from "./extension-runtime";
-import { serializeMessagesToResponsesInput } from "./serializer";
+import { acceptStoppedReplyProjection, clearStoppedReplyProjection, serializeMessagesToResponsesInput } from "./serializer";
 import { DEFAULT_EXTENSION_CONFIG, NATIVE_COMPACTION_FALLBACK_SUMMARY, NATIVE_COMPACTION_STRATEGY, NATIVE_COMPACTION_STRATEGY_V2, createNativeCompactionDetails } from "./types";
 
 const model = {
@@ -208,6 +208,33 @@ describe("compaction affinity recovery", () => {
 			userEntry("u2", "next question"),
 		];
 	}
+
+	// Review of 676401fc, item 3: the full-transcript resend after a retired checkpoint shows a stopped reply as the
+	// driver announced it, whatever its wording ("Halted." here), not only when a request shows "Stopped.".
+	test("a retired checkpoint's transcript resend keeps a stopped reply as the driver shows it", () => {
+		const halted = (messages: Array<Record<string, any>>) => {
+			for (const m of messages) if (m.role === "assistant" && m.stopReason === "aborted") {
+				m.content = [{ type: "text", text: "Halted." }]; m.stopReason = "stop"; delete m.errorMessage;
+			}
+			return messages;
+		};
+		const branch = linkBranch([...v2Branch(),
+			{ ...assistantEntry("stopped", ""), message: { ...assistantEntry("stopped", "").message, stopReason: "aborted", content: [] } },
+			userEntry("u3", "Shorter, please.")]);
+		const entry = branch.find((candidate) => candidate.id === "c1")!;
+		try {
+			acceptStoppedReplyProjection({ project: halted });
+			const payload = { ...piPayload(branch), input: [{ role: "developer", content: "fresh preamble" },
+				...serializeMessagesToResponsesInput(model as never, halted(structuredClone(contextMessages(branch))) as never)] };
+			expect(JSON.stringify(payload.input)).toContain("Halted.");
+			const safe = buildAffinitySafePayload(model as never, payload, branch as never, entry as never) as { ok: true; payload: { input: unknown[] } };
+			expect(safe.ok).toBe(true);
+			expect(JSON.stringify(safe.payload.input)).toContain("Halted.");
+			expect(JSON.stringify(safe.payload.input)).toContain("Noted. The cat is called Biscuit.");
+		} finally {
+			clearStoppedReplyProjection();
+		}
+	});
 
 	test("v2: a 409 recompacts the branch transcript on the current account, then resends once with that compaction", async () => {
 		const h = harness();

@@ -9,6 +9,7 @@ import {
 	createResponsesInputParitySignature,
 	grammarToolsFromPayload,
 	clearStoppedReplyProjection,
+	driverShowsStoppedReplies,
 	projectStoppedReplies,
 	serializeMessagesToResponsesInput,
 	STOPPED_REPLY_PROJECTION_EVENT,
@@ -389,6 +390,7 @@ async function loadHookHarness(options: HookHarnessOptions = {}): Promise<{
 
 	return {
 		offers,
+		sessionShutdown: handlers.get("session_shutdown")!,
 		context: handlers.get("context")!,
 		sessionBeforeCompact,
 		beforeProviderRequest,
@@ -2242,6 +2244,77 @@ test("input pressure after a checkpoint with a stopped reply: the inline rebuild
 	}
 });
 
+// Review of 676401fc, blocker: under input pressure the inline rebuild must number the live tail from the
+// same whole-history projection replay verifies (edits after the checkpoint applied to kept entries, an
+// earlier checkpoint inside the kept range skipped), and keep Pi's section-update mode. Each shape has a stopped
+// reply in the tail, which Pi numbers by its position in the whole history (msg_pi_N).
+async function inlineCompactionAfterCheckpoint(model: TestModel, branch: TestSessionEntry[], idPattern?: RegExp) {
+	const override = { inputLimit: 3000, reserveTokens: 1000 };
+	const settings = SettingsManager.inMemory({ compaction: { modelOverrides: { [`${model.provider}/${model.id}`]: override } } });
+	const create = spyOn(SettingsManager, "create").mockReturnValue(settings);
+	try {
+		const compactionItem = { type: "compaction", encrypted_content: "opaque-inline" };
+		const { beforeProviderRequest, v2CompactCalls } = await loadHookHarness({ v2CompactResult: { ok: true, compactionItem } });
+		const projection = buildSessionContext(branch.map((entry, i) => ({ ...entry, parentId: branch[i - 1]?.id ?? null })) as never);
+		const input = convertResponsesMessages(model as never,
+			{ messages: convertToLlm(stoppedReplyProjection(projection.messages as never) as never) } as never,
+			new Set([model.provider]), model.compat as never);
+		if (idPattern) expect(JSON.stringify(input)).toMatch(idPattern);
+		let aborted = false;
+		const ctx = { ...createContext({ model, branchEntries: branch }), abort: () => { aborted = true; } };
+		const wire = await beforeProviderRequest({ payload: { model: model.id, input } }, ctx) as { input: unknown[] };
+		expect(aborted).toBe(false);
+		expect(v2CompactCalls).toHaveLength(1);
+		expect(wire.input).toContainEqual(compactionItem);
+	} finally {
+		create.mockRestore();
+	}
+}
+const pressuredTail = (model: TestModel) => {
+	const live = createAssistantEntry("live", [createToolCallBlock("call_live", "read", { path: "a.txt" })], model, "toolUse");
+	live.message!.usage = { input: 2899, output: 100, totalTokens: 2999 };
+	return [
+		createAssistantEntry("stopped", [], model, "aborted"), createUserEntry("followup", "Reply with exactly: FOLLOWUP OK"),
+		live, createToolResultEntry("live_result", "call_live|fc_call_live", "read", "Long result " + "x".repeat(2000)),
+	];
+};
+const pressureModel = (compat: Record<string, unknown> = {}) => ({ ...defaultModel, contextWindow: 4000, maxTokens: 1000, compat });
+const v2Checkpoint = (id: string, firstKeptEntryId: string) => {
+	const entry = createCompactionEntry({ id, firstKeptEntryId, compactedWindow: [{ type: "compaction", encrypted_content: `window ${id}` }] });
+	entry.details!.strategy = NATIVE_COMPACTION_STRATEGY_V2;
+	return entry;
+};
+
+test("input pressure after a checkpoint whose kept entry a later edit omits: the inline rebuild keeps Pi's message ids", async () => {
+	const model = pressureModel();
+	const kept = createUserEntry("kept", "Kept question");
+	const omit: TestSessionEntry = { type: "context_edit", id: "omit", timestamp: nextTimestamp(), targetId: kept.id, replacement: null };
+	const branch = [kept, createAssistantEntry("answer", [createTextBlock("Kept answer")]), v2Checkpoint("checkpoint", kept.id),
+		omit, ...pressuredTail(model)];
+	await inlineCompactionAfterCheckpoint(model, branch, /msg_pi_/);
+});
+
+test("input pressure after successive checkpoints keeping the same first entry: the inline rebuild keeps Pi's message ids", async () => {
+	const model = pressureModel();
+	const kept = createUserEntry("kept", "Kept question");
+	const branch = [kept, createAssistantEntry("answer", [createTextBlock("Kept answer")]), v2Checkpoint("first", kept.id),
+		createUserEntry("between", "Between"), createAssistantEntry("between_answer", [createTextBlock("Between answer")]),
+		v2Checkpoint("second", kept.id), ...pressuredTail(model)];
+	await inlineCompactionAfterCheckpoint(model, branch, /msg_pi_/);
+});
+
+test("input pressure after a section update on a model without mid-conversation system messages compacts", async () => {
+	const model = pressureModel({ supportsMidConvoSystemMessages: false });
+	const kept = createUserEntry("kept", "Kept question");
+	const update: TestSessionEntry = { type: "message", id: "update", timestamp: nextTimestamp(),
+		message: { role: "system", content: "", sections: { skills: "<skills>moved</skills>" }, timestamp: 2 } };
+	const checkpoint = { ...v2Checkpoint("checkpoint", kept.id),
+		systemMessage: { role: "system", content: "", sections: { skills: "<skills>original</skills>" }, timestamp: 1 } };
+	const branch = [kept, checkpoint, createUserEntry("prior", "Prior question"),
+		createAssistantEntry("prior_answer", [createTextBlock("Prior answer", "final_answer")]), update, ...pressuredTail(model)];
+	await inlineCompactionAfterCheckpoint(model, branch);
+});
+
 // Review follow-up (on 2cfaad06): after a replay verified an interior section update (moved skills), input
 // pressure must keep that verification; a Stop before the update is the harder shape.
 test("input pressure after a replay with a moved skills update and a Stop compacts instead of aborting", async () => {
@@ -2300,6 +2373,18 @@ test("input sizing counts a stopped reply, so a large input before a Stop still 
 	} finally {
 		create.mockRestore();
 	}
+});
+
+// Review of 676401fc, item 4: an announcement holds for the session it was made in; the driver announces
+// again at every session start, so a later session never inherits an earlier session's projection.
+test("the driver's stopped-reply announcement ends with its session", async () => {
+	const hooks = await loadHookHarness();
+	hooks.offers.get(STOPPED_REPLY_PROJECTION_EVENT)!({ project: stoppedReplyProjection });
+	expect(driverShowsStoppedReplies()).toBe(true);
+	await hooks.sessionShutdown({ type: "session_shutdown" }, createContext({}));
+	expect(driverShowsStoppedReplies()).toBe(false);
+	hooks.offers.get(STOPPED_REPLY_PROJECTION_EVENT)!({ project: stoppedReplyProjection });
+	expect(driverShowsStoppedReplies()).toBe(true);
 });
 
 // Review of 2cfaad06, blocker 2: the driver announces its projection, so an immediate or

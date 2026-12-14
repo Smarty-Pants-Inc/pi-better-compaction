@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { Api, Model, OpenAIResponsesCompat } from "@earendil-works/pi-ai";
+import type { Api, Message, Model, OpenAIResponsesCompat } from "@earendil-works/pi-ai";
 import { buildSessionProjection, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { ResponsesCompatibleRequestPayload } from "./runtime";
 import type { NativeCompactionEntry } from "./types";
@@ -401,28 +401,80 @@ export function findEntriesStrictlyAfterCompactionBoundary(
 	return entries.slice(boundaryIndex + 1);
 }
 
+type NativeReplayHistory = {
+	boundaryIndex: number;
+	firstKeptEntryIndex: number;
+	preCompactionEntries: SessionEntry[];
+	postCompactionEntries: SessionEntry[];
+	compactionSummaryMessage: AgentMessage;
+	preCompactionKeptMessages: AgentMessage[];
+	postCompactionTailMessages: AgentMessage[];
+};
+
 /**
- * The message index Pi has reached when it serializes the first message after a native checkpoint's live
- * start: the checkpoint summary, then (unless the checkpoint keeps its response) the kept messages before it.
- * Unsigned replies in a separately serialized tail are numbered from here, as Pi numbers them.
+ * The history Pi sends after a native checkpoint, projected once over the whole kept-to-leaf branch so edits
+ * after the checkpoint apply to kept entries too, and split into the kept window and the live tail by source.
+ * Replay compares against exactly this; preflight rebuilds the tail from it (tracker #25654).
  */
-export function liveTailStartMessageIndex<TApi extends Api>(args: {
+function projectNativeReplayHistory(
+	branchEntries: readonly SessionEntry[],
+	compactionEntry: NativeCompactionEntry,
+): { ok: true; history: NativeReplayHistory } | { ok: false; reason: "compaction-boundary-not-found" | "first-kept-entry-not-found" } {
+	const boundaryIndex = findCompactionBoundaryIndex(branchEntries, compactionEntry.id);
+	if (boundaryIndex === undefined) return { ok: false, reason: "compaction-boundary-not-found" };
+	const firstKeptEntryIndex = findEntryIndexByIdBeforeBoundary(branchEntries, compactionEntry.firstKeptEntryId, boundaryIndex);
+	if (firstKeptEntryIndex === undefined) return { ok: false, reason: "first-kept-entry-not-found" };
+	const preCompactionEntries = branchEntries.slice(firstKeptEntryIndex, boundaryIndex);
+	const postCompactionEntries = branchEntries.slice(boundaryIndex + 1);
+	// A preflight checkpoint covers the request, not the response that arrived
+	// before turn_end could commit it. Keep that response on the live side.
+	if (compactionEntry.details.keepResponse) postCompactionEntries.unshift(...preCompactionEntries.splice(0));
+	// Project both windows together: a context_edit in the tail can target a kept
+	// entry. Split by source, not message count, since an omitted entry emits nothing.
+	const projected = projectReplayBranch(branchEntries.slice(firstKeptEntryIndex));
+	const tailIds = new Set(postCompactionEntries.map((entry) => entry.id));
+	const preCompactionKeptMessages: AgentMessage[] = [];
+	const postCompactionTailMessages: AgentMessage[] = [];
+	for (const { sourceEntry, messages } of projected.entries) {
+		if (sourceEntry.type === "compaction") continue; // The checkpoint summary is required separately.
+		const target = tailIds.has(sourceEntry.id) ? postCompactionTailMessages : preCompactionKeptMessages;
+		target.push(...messages);
+	}
+	return { ok: true, history: {
+		boundaryIndex, firstKeptEntryIndex, preCompactionEntries, postCompactionEntries,
+		compactionSummaryMessage: createCompactionSummaryAgentMessage(compactionEntry),
+		preCompactionKeptMessages, postCompactionTailMessages,
+	} };
+}
+
+/**
+ * The live tail after a native checkpoint as Pi sends it, from the same projection replay verifies: the
+ * checkpoint summary and kept window are serialized only to number the tail's unsigned replies as Pi numbers
+ * them over the whole history. Undefined when the checkpoint's boundary or first kept entry is gone.
+ */
+export function serializeNativeReplayTail<TApi extends Api>(args: {
 	model: Model<TApi>;
 	branchEntries: readonly SessionEntry[];
 	compactionEntry: NativeCompactionEntry;
-	compactionIndex: number;
 	grammarTools?: GrammarTools;
 	stoppedReplies?: boolean;
-}): number {
-	const { compactionEntry: entry } = args;
-	const firstKept = args.branchEntries.findIndex((item) => item.id === entry.firstKeptEntryId);
-	const kept = entry.details.keepResponse || firstKept < 0 || firstKept > args.compactionIndex
-		? [] : collectLiveTailMessages(args.branchEntries.slice(firstKept, args.compactionIndex));
-	const out = { value: 0 };
-	serializeMessagesToResponsesInput(args.model, [createCompactionSummaryAgentMessage(entry), ...kept], {
-		grammarTools: args.grammarTools, stoppedReplies: args.stoppedReplies, messageIndexOut: out,
+	sectionUpdates?: boolean;
+	messageStarts?: Map<number, Message>;
+}): ResponsesInputItem[] | undefined {
+	const projected = projectNativeReplayHistory(args.branchEntries, args.compactionEntry);
+	if (!projected.ok) return undefined;
+	const { compactionSummaryMessage, preCompactionKeptMessages, postCompactionTailMessages } = projected.history;
+	const options = () => ({
+		grammarTools: args.grammarTools, stoppedReplies: args.stoppedReplies,
+		...(args.sectionUpdates ? { sectionUpdates: new Map<number, ResponsesInputMessageItem>() } : {}),
 	});
-	return out.value;
+	const out = { value: 0 };
+	serializeMessagesToResponsesInput(args.model, [compactionSummaryMessage, ...preCompactionKeptMessages], {
+		...options(), messageIndexOut: out,
+	});
+	return serializeMessagesToResponsesInput(args.model, postCompactionTailMessages, {
+		...options(), startMessageIndex: out.value, messageStarts: args.messageStarts,
+	});
 }
 
 export function collectLiveTailMessages(entries: readonly SessionEntry[]): AgentMessage[] {
@@ -447,25 +499,12 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 	branchEntries: readonly SessionEntry[];
 	compactionEntry: NativeCompactionEntry;
 }): NativeReplayPayloadRewriteResult {
-	const boundaryIndex = findCompactionBoundaryIndex(args.branchEntries, args.compactionEntry.id);
-	if (boundaryIndex === undefined) {
-		return {
-			ok: false,
-			reason: "compaction-boundary-not-found",
-		};
-	}
-
-	const firstKeptEntryIndex = findEntryIndexByIdBeforeBoundary(
-		args.branchEntries,
-		args.compactionEntry.firstKeptEntryId,
-		boundaryIndex,
-	);
-	if (firstKeptEntryIndex === undefined) {
-		return {
-			ok: false,
-			reason: "first-kept-entry-not-found",
-		};
-	}
+	const projectedHistory = projectNativeReplayHistory(args.branchEntries, args.compactionEntry);
+	if (!projectedHistory.ok) return projectedHistory;
+	const {
+		boundaryIndex, firstKeptEntryIndex, preCompactionEntries, postCompactionEntries,
+		compactionSummaryMessage, preCompactionKeptMessages, postCompactionTailMessages,
+	} = projectedHistory.history;
 
 	// Pi can also collapse all prompt changes into the head. In that case
 	// preserve the existing replay path, even when the branch contains patches.
@@ -495,23 +534,6 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
 		};
 	}
 
-	const preCompactionEntries = args.branchEntries.slice(firstKeptEntryIndex, boundaryIndex);
-	const postCompactionEntries = args.branchEntries.slice(boundaryIndex + 1);
-	// A preflight checkpoint covers the request, not the response that arrived
-	// before turn_end could commit it. Keep that response on the live side.
-	if (args.compactionEntry.details.keepResponse) postCompactionEntries.unshift(...preCompactionEntries.splice(0));
-	// Project both windows together: a context_edit in the tail can target a kept
-	// entry. Split by source, not message count, since an omitted entry emits nothing.
-	const projected = projectReplayBranch(args.branchEntries.slice(firstKeptEntryIndex));
-	const tailIds = new Set(postCompactionEntries.map((entry) => entry.id));
-	const preCompactionKeptMessages: AgentMessage[] = [];
-	const postCompactionTailMessages: AgentMessage[] = [];
-	for (const { sourceEntry, messages } of projected.entries) {
-		if (sourceEntry.type === "compaction") continue; // The checkpoint summary is required separately.
-		const target = tailIds.has(sourceEntry.id) ? postCompactionTailMessages : preCompactionKeptMessages;
-		target.push(...messages);
-	}
-	const compactionSummaryMessage = createCompactionSummaryAgentMessage(args.compactionEntry);
 	const history = [compactionSummaryMessage, ...preCompactionKeptMessages, ...postCompactionTailMessages];
 	const grammarTools = grammarToolsFromPayload(args.payload);
 	const projectHistory = (matchLegacyThinking = false, stoppedReplies = false) => {
