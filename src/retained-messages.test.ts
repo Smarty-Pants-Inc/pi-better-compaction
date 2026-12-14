@@ -131,6 +131,56 @@ describe("buildRetainedMessages", () => {
 		expect(result).toEqual([userItem("small")]);
 	});
 
+	test("keeps the newest user message whole while it fits the budget, even over the per-item cap", () => {
+		// 164K chars ≈ 41K tokens: over the default 32,768-token cap, within the 65,536-token budget.
+		const page = userItem("row;".repeat(41_000));
+		const older = userItem("y".repeat(140_000));
+		const result = buildRetainedMessages([userItem("seed"), older, page]);
+		// The older oversized item keeps the per-item rule; the newest stays byte-identical.
+		expect(result).toEqual([userItem("seed"), page]);
+		expect(JSON.stringify(result.at(-1))).not.toContain("characters cut here");
+	});
+
+	test("cuts the newest user message to the budget only when it is larger than the budget", () => {
+		const huge = userItem("A".repeat(150_000) + "z".repeat(150_000)); // ≈ 75K tokens, over the 65,536 budget
+		const result = buildRetainedMessages([userItem("seed"), huge]);
+		const kept = result.at(-1) as { role: string; content: Array<{ text: string }> };
+		expect(kept.role).toBe("user");
+		expect(estimateItemTokens(kept)).toBeLessThanOrEqual(RETAINED_MESSAGE_TOKEN_BUDGET);
+		const text = kept.content[0]!.text;
+		expect(text).toContain("characters cut here so this message fits beside the compaction");
+		expect(text.startsWith("AAAA")).toBe(true);
+		expect(text.endsWith("zzzz")).toBe(true);
+	});
+
+	test("keeps the newest message a person wrote whole by provenance, while a later converted user item keeps the per-item cap", () => {
+		const page = userItem("row;".repeat(41_000)); // ≈ 41K tokens: over the per-item cap, within the budget.
+		const converted = userItem("bash output ".repeat(12_000)); // ≈ 36K tokens, a user item Pi converted.
+		const result = buildRetainedMessages([userItem("seed"), page, converted], undefined, undefined, 1);
+		expect(result).toEqual([userItem("seed"), page]);
+	});
+
+	test("sizes an inline image at a fixed size, so the newest message with a large image stays whole", () => {
+		const withImage = {
+			role: "user",
+			content: [
+				{ type: "input_text", text: "row;".repeat(35_000) }, // ≈ 35K tokens: over the per-item cap.
+				{ type: "input_image", image_url: `data:image/png;base64,${"A".repeat(1_000_000)}` },
+			],
+		};
+		const result = buildRetainedMessages([userItem("seed"), withImage]);
+		expect(result).toEqual([userItem("seed"), withImage]);
+	});
+
+	test("cuts an over-budget newest message on character boundaries, never leaving half a surrogate", () => {
+		const huge = userItem("😀".repeat(150_000)); // 300K UTF-16 units ≈ 75K tokens, over the 65,536 budget.
+		const kept = buildRetainedMessages([huge]).at(-1) as { content: Array<{ text: string }> };
+		const text = kept.content[0]!.text;
+		expect(text).toContain("characters cut here so this message fits beside the compaction");
+		expect(estimateItemTokens(kept)).toBeLessThanOrEqual(RETAINED_MESSAGE_TOKEN_BUDGET);
+		expect(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(text)).toBe(false);
+	});
+
 	test("returns empty array for empty input", () => {
 		expect(buildRetainedMessages([])).toEqual([]);
 	});

@@ -1609,6 +1609,47 @@ test("V2 compacts through the last user, then replays every sibling and its outp
 	expect(replay.max_output_tokens).toBe(16); // No route override: preserve Pi's allowance.
 });
 
+test("a mid-turn V2 compaction keeps the newest user turn even when it exceeds the per-item cap", async () => {
+	// The recorded shape: a seed, then three pages of ~165k characters each, each over the default
+	// 32,768-token (131,072-character) per-item cap. Pi compacts after page 3's tool result and keeps
+	// from page 3; the native window replaces that kept range, so it must still carry page 3.
+	const { sessionBeforeCompact, beforeProviderRequest, v2CompactCalls } = await loadHookHarness({
+		v2CompactResult: { ok: true, compactionItem: { type: "compaction", id: "cmp_pages", encrypted_content: "opaque" } },
+	});
+	const model = { ...defaultModel, contextWindow: 272000, maxTokens: 128000 };
+	const page = (n: number, size: number) => `TEST inventory page ${n}\n` + `row ${n};`.repeat(size / 6);
+	const seed = createUserEntry("seed", "TEST batch seed. Save the batch, then answer each page. " + "s".repeat(18_668));
+	const branch: TestSessionEntry[] = [seed, createAssistantEntry("seed_reply", [createTextBlock("BATCH SAVED.")], model)];
+	for (const [n, size] of [[1, 165_000], [2, 164_000], [3, 163_950]] as const) {
+		const call = createToolCallBlock(`call_p${n}`, "read", { path: `page${n}.txt` });
+		branch.push(
+			createUserEntry(`page${n}`, page(n, size)),
+			createAssistantEntry(`page${n}_call`, [call], model, "toolUse"),
+			createToolResultEntry(`page${n}_result`, call.id, call.name, `TEST page ${n} rows checked`),
+		);
+		if (n < 3) branch.push(createAssistantEntry(`page${n}_reply`, [createTextBlock(`PAGE${n} OK`)], model));
+	}
+	const event = { reason: "threshold", signal: new AbortController().signal, preparation: {
+		firstKeptEntryId: "page3", tokensBefore: 180_771, messagesToSummarize: [], turnPrefixMessages: [],
+	} };
+	const result = await sessionBeforeCompact(event, createContext({ model, branchEntries: branch })) as {
+		compaction: { details: TestSessionEntry["details"]; summary: string; firstKeptEntryId: string };
+	};
+	expect(v2CompactCalls).toHaveLength(1);
+	const entry: TestSessionEntry = { type: "compaction", id: "cp", timestamp: nextTimestamp(), ...result.compaction };
+	const branchEntries = [...branch, entry];
+	const payload = await buildPiReplayPayload({ model, instructions: "instructions", freshPreamble: "fresh", branchEntries, compactionEntry: entry });
+	const replay = await beforeProviderRequest({ payload }, createContext({ model, branchEntries })) as { input: unknown[] };
+	const users = replay.input.filter((item) => (item as { role?: string }).role === "user");
+	const label = (item: unknown) => JSON.stringify(item).slice(0, 80);
+	// The turn the model is continuing is page 3: the newest user item, before the compaction item, and whole,
+	// since it fits the retained budget (Pi re-sends a kept user message unchanged).
+	expect(label(users.at(-1))).toContain("TEST inventory page 3");
+	expect(users.at(-1)).toEqual({ role: "user", content: [{ type: "input_text", text: page(3, 163_950) }] });
+	const page3 = replay.input.indexOf(users.at(-1));
+	expect(page3).toBeLessThan(replay.input.findIndex((item) => (item as { type?: string }).type === "compaction"));
+});
+
 test("route limits default to Pi's window and never undercut the compaction threshold", () => {
 	expect(inputLimit(272000, undefined, 27200)).toBe(272000);
 	expect(inputLimit(272000, 144000, 27200)).toBe(244800);
