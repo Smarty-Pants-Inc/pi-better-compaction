@@ -10,7 +10,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { registerExtensionRuntime } from "./extension-runtime";
 import { maskingEmit } from "../test/credential-guard-events";
-import { runNativeFallbackCompaction } from "./native-fallback";
 import { inputLimit, refusedBeforeOutput } from "./fitting-prefix";
 import { clearRequestContextCache } from "./request-context-cache";
 import {
@@ -80,9 +79,6 @@ type HookHarnessOptions = {
 	v2CompactResult?: Record<string, unknown>;
 	config?: Partial<ExtensionConfig>;
 	nativeFallbackResult?: Record<string, unknown>;
-	/** Result of Pi's own summary (piSummary), unless piCompact runs Pi's real compact(). */
-	piSummaryResult?: Record<string, unknown>;
-	piCompact?: boolean;
 	mask?: (messages: unknown[]) => unknown[];
 	anthropicCompactResult?: Record<string, unknown>;
 };
@@ -295,8 +291,6 @@ function createContext(args: {
 	registryModels?: Array<{ provider: string; id: string }>;
 	authBaseUrl?: string;
 	sessionFile?: string;
-	/** The host's model stream; Pi's real provider code by default. */
-	streamSimple?: (model: never, context: never, options?: Record<string, unknown>) => unknown;
 } = {}) {
 	const branchEntries = args.branchEntries ?? [];
 	const model = args.model ?? defaultModel;
@@ -312,8 +306,8 @@ function createContext(args: {
 				(args.registryModels ?? []).find((entry) => entry.provider === provider && entry.id === modelId),
 			getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "sk-test-native-compaction", baseUrl: args.authBaseUrl }),
 			// The host's model stream: Pi's real provider code, with the host's request-time key.
-			streamSimple: args.streamSimple ?? ((model: never, context: never, options?: Record<string, unknown>) =>
-				streamSimple(model, context, { ...options, apiKey: "sk-test-summary" })),
+			streamSimple: (model: never, context: never, options?: Record<string, unknown>) =>
+				streamSimple(model, context, { ...options, apiKey: "sk-test-summary" }),
 		},
 		sessionManager: {
 			getBranch: () => branchEntries,
@@ -366,8 +360,6 @@ async function loadHookHarness(options: HookHarnessOptions = {}): Promise<{
 			}),
 			runNativeFallbackCompaction: async (args: Record<string, unknown>) => {
 				fallbackCalls.push(args);
-				if (options.piCompact) return args.outcome = await runNativeFallbackCompaction({ ...args, compactFn: piCompact } as never);
-				if (args.piSummary) return (options.piSummaryResult ?? { ok: true, result: { summary: "Pi summary" } }) as never;
 				return (options.nativeFallbackResult ?? { ok: false, reason: "no-model-configured" }) as never;
 			},
 			executeNativeCompaction: async (args: Record<string, unknown>) => {
@@ -2463,11 +2455,19 @@ test("responsesNativeNewChains=false: new Responses chains use Pi's summary, nat
 	reply.message!.usage = { input: 2899, output: 100, totalTokens: 2999 };
 	const fresh = [createUserEntry("seed", "seed"), reply, createUserEntry("next", "continue")];
 	expect(offer(gated, createContext({ model, branchEntries: fresh }))).toBe(0);
-	// A window with room for Pi's summary request and its output.
+	// This 4,000-token window cannot hold Pi's summary request and its output (S1): the branch compacts natively.
+	const small = await loadHookHarness({ ...options, config: { responsesNativeNewChains: false } });
+	for (const reason of ["manual", "threshold", "overflow"]) {
+		const result = await small.sessionBeforeCompact(compactEvent(reason, "next"), createContext({ model, branchEntries: fresh })) as
+			{ compaction?: { details?: { strategy?: string } } } | undefined;
+		expect(result?.compaction?.details?.strategy).toBe(NATIVE_COMPACTION_STRATEGY_V2);
+	}
+	expect(small.v2CompactCalls).toHaveLength(3);
+	expect(small.fallbackCalls).toHaveLength(0);
+	// With room for the summary the hook returns nothing, and Pi writes its own summary.
 	const roomy = { ...model, contextWindow: 200_000 };
 	for (const reason of ["manual", "threshold", "overflow"]) {
-		expect(await gated.sessionBeforeCompact(compactEvent(reason, "next"), createContext({ model: roomy, branchEntries: fresh })))
-			.toEqual({ compaction: { summary: "Pi summary" } });
+		expect(await gated.sessionBeforeCompact(compactEvent(reason, "next"), createContext({ model: roomy, branchEntries: fresh }))).toBeUndefined();
 	}
 	// The inline preflight also leaves Pi's request alone (it would compact inline today).
 	const settings = SettingsManager.inMemory({ compaction: { modelOverrides: {
@@ -2480,8 +2480,7 @@ test("responsesNativeNewChains=false: new Responses chains use Pi's summary, nat
 			.toBeUndefined();
 		expect(gated.v2CompactCalls).toHaveLength(0);
 		expect(gated.compactCalls).toHaveLength(0);
-		// Each: compactionModel (none), then Pi's own summary with the current model.
-		expect(gated.fallbackCalls.map(call => !!call.piSummary)).toEqual([false, true, false, true, false, true]);
+		expect(gated.fallbackCalls).toHaveLength(3);
 		expect(offer(today, createContext({ model, branchEntries: fresh }))).toBe(2);
 		await today.beforeProviderRequest({ payload: { model: model.id, input } }, createContext({ model, branchEntries: fresh }));
 		expect(today.v2CompactCalls).toHaveLength(1);
@@ -2525,20 +2524,16 @@ test("responsesNativeNewChains=false: new Responses chains use Pi's summary, nat
 	expect(today.anthropicCalls).toHaveLength(1);
 });
 
-// A Responses endpoint for Pi's summary request. It records each request and answers with
-// summary text, an empty reply, or the provider's refusal content.
-function summaryEndpoint(reply: { text: string } | { refusal: string }) {
+// A Responses endpoint for Pi's summary request. It records each request and answers with summary text.
+function summaryEndpoint(reply: { text: string }) {
 	const requests: Array<Record<string, unknown>> = [];
 	const server = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(request) {
 		requests.push(await request.json() as Record<string, unknown>);
-		const refusal = "refusal" in reply;
-		const part = refusal ? { type: "refusal", refusal: reply.refusal } : { type: "output_text", text: reply.text, annotations: [] };
-		const item = { type: "message", id: "msg_summary", role: "assistant", status: "completed", content: [part] };
+		const item = { type: "message", id: "msg_summary", role: "assistant", status: "completed",
+			content: [{ type: "output_text", text: reply.text, annotations: [] }] };
 		const events = [
 			{ type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", content: [] } },
-			refusal
-				? { type: "response.refusal.delta", output_index: 0, item_id: item.id, content_index: 0, delta: reply.refusal }
-				: { type: "response.output_text.delta", output_index: 0, item_id: item.id, content_index: 0, delta: reply.text },
+			{ type: "response.output_text.delta", output_index: 0, item_id: item.id, content_index: 0, delta: reply.text },
 			{ type: "response.output_item.done", output_index: 0, item },
 			{ type: "response.completed", response: { id: "resp_summary", status: "completed", output: [item],
 				usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } } },
@@ -2555,15 +2550,14 @@ function summaryEndpoint(reply: { text: string } | { refusal: string }) {
 	} };
 }
 
-// A fresh Responses branch (no native checkpoint) and Pi's preparation for it. Pi's default
-// compaction, run when the hook returns nothing, is Pi's real compact() through the host stream.
+// A fresh Responses branch (no native checkpoint) and Pi's preparation for it. When the hook returns
+// nothing, Pi writes its own summary: here Pi's real compact() through Pi's real provider code.
 async function compactFreshBranch(args: {
 	endpoint: ReturnType<typeof summaryEndpoint>; summarize: string[]; kept?: TestSessionEntry[]; mask?: (messages: unknown[]) => unknown[];
-	streamSimple?: Parameters<typeof createContext>[0]["streamSimple"];
 }) {
 	const model = { ...defaultModel, baseUrl: args.endpoint.baseUrl, contextWindow: 128_000, maxTokens: 32_000,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
-	const hooks = await loadHookHarness({ piCompact: true, mask: args.mask, config: { responsesNativeNewChains: false },
+	const hooks = await loadHookHarness({ mask: args.mask, config: { responsesNativeNewChains: false },
 		v2CompactResult: { ok: true, compactionItem: { type: "compaction", id: "cmp_native", encrypted_content: "opaque" } } });
 	const summarized = args.summarize.flatMap((text, i) => [createUserEntry(`u${i}`, text), createAssistantEntry(`a${i}`, [createTextBlock("Noted.")], model)]);
 	const kept = args.kept ?? [createUserEntry("next", "Continue.")];
@@ -2574,7 +2568,7 @@ async function compactFreshBranch(args: {
 		settings: { enabled: true, reserveTokens: 32_768, keepRecentTokens: 20_000 },
 	};
 	const signal = new AbortController().signal;
-	const ctx = createContext({ model, branchEntries: [...summarized, ...kept], streamSimple: args.streamSimple,
+	const ctx = createContext({ model, branchEntries: [...summarized, ...kept],
 		sessionFile: join(mkdtempSync(join(tmpdir(), "pbc-gate-")), "session.jsonl") });
 	type Compaction = { summary: string; details?: { strategy?: string; compactedWindow?: unknown[] } };
 	const result = await hooks.sessionBeforeCompact({ reason: "threshold", willRetry: false, signal, preparation }, ctx) as
@@ -2584,24 +2578,32 @@ async function compactFreshBranch(args: {
 	const appended = result === undefined
 		? await piCompact(preparation as never, model as never, undefined, undefined, undefined, signal, undefined, ctx.modelRegistry.streamSimple as never) as Compaction
 		: result.compaction;
-	return { appended, hooks, result, sentByHook, sent: args.endpoint.requests.map(request => request.max_output_tokens) };
+	return { result, appended, hooks, sentByHook, sent: args.endpoint.requests.map(request => request.max_output_tokens) };
 }
 
 test("Pi's summary is used only when its request leaves room for the summary; otherwise native (S1)", async () => {
 	const endpoint = summaryEndpoint({ text: "## Goal\nKeep going." });
 	try {
-		// Prose near the threshold: Pi's request estimate leaves its summary a few thousand tokens at most.
+		// Prose near the threshold: Pi's request leaves its summary a few thousand tokens at most.
 		const prose = Array.from({ length: 40 }, () => "The review covered the plan, the risks and the open questions in plain words. ".repeat(155));
 		const { appended, hooks, sent } = await compactFreshBranch({ endpoint, summarize: prose });
 		expect(sent).toEqual([]);
 		expect(appended?.details?.strategy).toBe(NATIVE_COMPACTION_STRATEGY_V2);
 		expect(hooks.v2CompactCalls).toHaveLength(1);
 
-		// With room for the summary, Pi's summary is used, through the host stream at Pi's output budget.
+		// Dense punctuation can run near two characters per token: 240,000 characters of "0," leave too
+		// little room on this 128,000-token window, although four (or 3.5) characters per token would not.
+		const dense = await compactFreshBranch({ endpoint, summarize: ["0,".repeat(60_000), "0,".repeat(60_000)] });
+		expect(dense.sent).toEqual([]);
+		expect(dense.appended?.details?.strategy).toBe(NATIVE_COMPACTION_STRATEGY_V2);
+
+		// With room for the summary the hook returns nothing; Pi's own summary runs at Pi's output budget.
 		const roomy = await compactFreshBranch({ endpoint, summarize: ["Short history."] });
+		expect(roomy.result).toBeUndefined();
 		expect(roomy.appended?.summary).toBe("## Goal\nKeep going.");
 		expect(roomy.sent).toEqual([Math.floor(0.8 * 32_768)]);
 		expect(roomy.hooks.v2CompactCalls).toHaveLength(0);
+		expect(roomy.hooks.fallbackCalls).toHaveLength(1);
 	} finally {
 		endpoint.stop();
 	}
@@ -2626,51 +2628,20 @@ test("a kept tool result too large to replay compacts natively, which spills it 
 	}
 });
 
-test.each([
-	["a refusal", { refusal: "I can't help with that." }],
-	["an empty reply", { text: "" }],
-] as const)("Pi's summary is checked before it replaces the conversation: %s compacts natively (S2)", async (_label, reply) => {
-	const endpoint = summaryEndpoint(reply);
-	try {
-		const { appended, hooks, sent } = await compactFreshBranch({ endpoint, summarize: ["Short history."] });
-		expect(sent).toHaveLength(1);
-		expect(appended?.details?.strategy).toBe(NATIVE_COMPACTION_STRATEGY_V2);
-		expect(hooks.fallbackCalls.at(-1)?.outcome).toEqual({ ok: false, reason: "refusal" in reply ? "refused-summary" : "empty-summary" });
-		expect(hooks.v2CompactCalls).toHaveLength(1);
-	} finally {
-		endpoint.stop();
-	}
-});
-
-test("Pi's summary request carries the masking hook's clones", async () => {
+test("kept results that each fit but together exceed the input limit compact natively (S3, whole tail)", async () => {
 	const endpoint = summaryEndpoint({ text: "## Goal\nKeep going." });
 	try {
-		const secret = "SECRET-abcdefghijklmnopqrstuvwx";
-		const mask = (messages: unknown[]) => JSON.parse(JSON.stringify(messages).replaceAll(secret, "[withheld]")) as unknown[];
-		const { appended, sent } = await compactFreshBranch({ endpoint, summarize: [`The deploy key is ${secret}.`], mask });
-		expect(sent).toHaveLength(1);
-		expect(appended?.summary).toBe("## Goal\nKeep going.");
-		expect(JSON.stringify(endpoint.requests)).toContain("[withheld]");
-		expect(JSON.stringify(endpoint.requests)).not.toContain(secret);
-	} finally {
-		endpoint.stop();
-	}
-});
-
-test("a summary whose provider body was never seen is not accepted: the branch compacts natively", async () => {
-	const endpoint = summaryEndpoint({ text: "## Goal\nKeep going." });
-	try {
-		// A host stream that ignores the fetch option (another transport, or a provider of its own):
-		// a refusal in its reply could not be detected.
-		const { appended, hooks, sent } = await compactFreshBranch({ endpoint, summarize: ["Short history."],
-			streamSimple: (model, context, options) => {
-				const { fetch: _ignored, ...rest } = options ?? {};
-				return streamSimple(model, context, { ...rest, apiKey: "sk-test-summary" });
-			} });
-		expect(sent).toHaveLength(1);
-		expect(hooks.fallbackCalls.at(-1)?.outcome).toEqual({ ok: false, reason: "unchecked-summary" });
-		expect(appended?.details?.strategy).toBe(NATIVE_COMPACTION_STRATEGY_V2);
-		expect(hooks.v2CompactCalls).toHaveLength(1);
+		// The limit here is the 128,000-token window. Each result is about 50,000 estimated tokens: one fits, three do not.
+		const result = (n: number) => {
+			const call = createToolCallBlock(`call_${n}`, "read", { path: `part${n}.log` });
+			return [createAssistantEntry(`a${n}`, [call]), createToolResultEntry(`t${n}`, call.id, "read", `part ${n} detail line\n`.repeat(9_000))];
+		};
+		const one = await compactFreshBranch({ endpoint, summarize: ["Short history."], kept: [createUserEntry("k", "Read the parts."), ...result(1)] });
+		expect(one.result).toBeUndefined();
+		const three = await compactFreshBranch({ endpoint, summarize: ["Short history."],
+			kept: [createUserEntry("k", "Read the parts."), ...result(1), ...result(2), ...result(3)] });
+		expect(three.hooks.v2CompactCalls).toHaveLength(1);
+		expect(three.appended?.details?.strategy).toBe(NATIVE_COMPACTION_STRATEGY_V2);
 	} finally {
 		endpoint.stop();
 	}
@@ -2679,13 +2650,11 @@ test("a summary whose provider body was never seen is not accepted: the branch c
 // The masking hook does not answer (no listener, or one that leaves the result unset).
 const unanswered = () => null as unknown as unknown[];
 
-test("an unanswered masking hook: the extension sends nothing for Pi's summary and Pi compacts on its own", async () => {
+test("an unanswered masking hook on a safe branch: the extension sends nothing and Pi writes its own summary", async () => {
 	const endpoint = summaryEndpoint({ text: "## Goal\nKeep going." });
 	try {
-		const secret = "SECRET-abcdefghijklmnopqrstuvwx";
-		const { hooks, result, sentByHook } = await compactFreshBranch({ endpoint, summarize: [`The deploy key is ${secret}.`], mask: unanswered });
+		const { hooks, result, sentByHook } = await compactFreshBranch({ endpoint, summarize: ["The deploy key is SECRET-abcdefghijklmnopqrstuvwx."], mask: unanswered });
 		expect({ sentByHook, result }).toEqual({ sentByHook: 0, result: undefined });
-		expect(hooks.fallbackCalls.at(-1)?.outcome).toEqual({ ok: false, reason: "credential-guard-unavailable" });
 		expect(hooks.v2CompactCalls).toHaveLength(0);
 	} finally {
 		endpoint.stop();
