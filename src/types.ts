@@ -335,7 +335,7 @@ export const DEFAULT_EXTENSION_CONFIG: ExtensionConfig = {
 	responsesCompactApis: [...RESPONSES_COMPACT_CAPABLE_APIS],
 	compactionVersion: "v2",
 	retainedMessageMaxItemTokens: MAX_SINGLE_ITEM_TOKENS,
-	responsesNativeNewChains: false,
+	responsesNativeNewChains: true,
 	notifyOnLoad: false,
 	debug: false,
 	logProviderPayloads: false,
