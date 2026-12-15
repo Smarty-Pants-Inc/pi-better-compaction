@@ -64,7 +64,7 @@ export type ExtensionConfig = {
 	 * beside the compaction blob. Default 32768, so a host's long first prompt envelope is kept.
 	 */
 	retainedMessageMaxItemTokens: number;
-	/** Start new native Responses chains. Default false: only a branch whose latest compaction is a native Responses checkpoint stays native; others use Pi's summary. */
+	/** Start new native Responses chains. Default true (provider-native compaction). False: only a branch whose latest compaction is a native Responses checkpoint stays native; others use Pi's summary. */
 	responsesNativeNewChains: boolean;
 	notifyOnLoad: boolean;
 	debug: boolean;
@@ -335,7 +335,7 @@ export const DEFAULT_EXTENSION_CONFIG: ExtensionConfig = {
 	responsesCompactApis: [...RESPONSES_COMPACT_CAPABLE_APIS],
 	compactionVersion: "v2",
 	retainedMessageMaxItemTokens: MAX_SINGLE_ITEM_TOKENS,
-	responsesNativeNewChains: false,
+	responsesNativeNewChains: true,
 	notifyOnLoad: false,
 	debug: false,
 	logProviderPayloads: false,
