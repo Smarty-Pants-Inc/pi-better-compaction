@@ -2417,10 +2417,11 @@ test.each(["v1", "v2"] as const)("a cold compaction right after a Stop keeps the
 	expect(sent).toContain("Partial report\\n\\nHalted.");
 });
 
-// Stopgap: a Responses branch without a native latest checkpoint compacts with Pi's own
-// summary at every entry point; a native chain and the Anthropic route behave as before.
-test("responsesNativeNewChains=false: new Responses chains use Pi's summary, native chains are unchanged", async () => {
-	expect(DEFAULT_EXTENSION_CONFIG.responsesNativeNewChains).toBe(false);
+// Opt-in: with responsesNativeNewChains=false, a Responses branch without a native latest checkpoint
+// compacts with Pi's own summary at every entry point; a native chain and the Anthropic route behave as before.
+// The default is true: provider-native compaction is the default wherever the provider supports it.
+test("responsesNativeNewChains=false (opt-in): new Responses chains use Pi's summary, native chains are unchanged", async () => {
+	expect(DEFAULT_EXTENSION_CONFIG.responsesNativeNewChains).toBe(true);
 	const compactionItem = { type: "compaction", id: "cmp_gate", encrypted_content: "opaque" };
 	const options = { v2CompactResult: { ok: true, compactionItem } };
 	const gated = await loadHookHarness({ ...options, config: { responsesNativeNewChains: false } });
