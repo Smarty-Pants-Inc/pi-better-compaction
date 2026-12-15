@@ -1,0 +1,28 @@
+name: review-before-ci
+
+# No CI before review: every new head of an ordinary same-repository PR goes back to
+# draft, so its CI waits for a review of that exact head. Marking the PR ready
+# (ready_for_review) starts CI. Merge-queue heads and the queue's own updates
+# of a PR (sender mergify[bot]) are left alone, so a queued PR stays queued.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  back-to-draft:
+    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && !startsWith(github.head_ref, 'mergify/merge-queue/') && !startsWith(github.head_ref, 'tmp-mergify/') && github.event.sender.login != 'mergify[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      # convertPullRequestToDraft with GITHUB_TOKEN needs contents: write as well (cli/cli#8910).
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Convert the PR back to draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: gh pr ready --undo "$PR" --repo "$REPO"
