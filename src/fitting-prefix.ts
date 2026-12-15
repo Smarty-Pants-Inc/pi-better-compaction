@@ -1,5 +1,6 @@
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
+import * as ai from "@earendil-works/pi-ai";
 import type { Message } from "@earendil-works/pi-ai";
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { ResponsesCompatibleRequestPayload } from "./runtime";
@@ -157,6 +158,21 @@ export async function retainOutput(ctx: ExtensionContext, item: ResponsesInputIt
 		`Line 1 is metadata; concatenate the JSON strings on lines 2–${lines.length}. Do not repeat the call.` };
 }
 
+// Pi (pi-ai >= 1.x) drops the oldest images from every live request to fit its request-byte
+// budget. The usage compactFittingPrefix trusts measured that fitted request, so send the
+// compaction request the same way; otherwise it carries every image Pi never sent and the
+// provider rejects a prefix the estimate believes fits. Older pi-ai sends all images live too.
+type FitImages = (payload: unknown, model: unknown, context: { messages: Message[] }, budget?: number) => { payload: unknown };
+function asPiSends(request: NativeCompactionRequestBody, plan: Plan): NativeCompactionRequestBody {
+	const fit = (ai as Record<string, unknown>).fitRequestImages as FitImages | undefined;
+	if (typeof fit !== "function") return request;
+	try {
+		return fit(request, plan.model, { messages: [...plan.starts.values()] }, plan.imageBudgetBytes).payload as NativeCompactionRequestBody;
+	} catch {
+		return request; // Too large even without images: the provider's answer decides, as before.
+	}
+}
+
 type Plan = {
 	request: NativeCompactionRequestBody;
 	starts: Map<number, Message>;
@@ -168,6 +184,8 @@ type Plan = {
 	replayFrame?: number;
 	forcePrefix: boolean;
 	tokensBefore: number;
+	// Pi's image request budget (settings), if the host exposes it.
+	imageBudgetBytes?: number;
 	execute: (request: NativeCompactionRequestBody, split: boolean) => Promise<V2CompactionResult>;
 };
 
@@ -251,7 +269,7 @@ export async function compactFittingPrefix(plan: Plan) {
 		retained = buildRetainedMessages(prefix, undefined, plan.maxItemTokens);
 		if (split && replayFrame + estimateInput([...retained, ...tail]) >= limit) throw boundary();
 		try {
-			result = await plan.execute({ ...request, input: prefix }, split);
+			result = await plan.execute(asPiSends({ ...request, input: prefix }, plan), split);
 		} catch (error) {
 			if (split) throw boundary();
 			throw error;
