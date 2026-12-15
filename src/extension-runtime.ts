@@ -595,6 +595,7 @@ async function runResponsesV2Compact(
 		tokensBefore: event.preparation.tokensBefore,
 		forcePrefix: !!inline || recovery,
 		replayFrame: inline?.frame,
+		imageBudgetBytes: imageRequestBudget(ctx),
 		execute: (prefix, split) => {
 			writeDebugArtifact("compaction-event", {
 				event: "responses-input-budget", inputLimit: limit, model: runtime.model, action: split ? "prefix" : "full",
@@ -1297,6 +1298,17 @@ function refuseInput(ctx: ExtensionContext, error: unknown): void {
 	notifyWarning(ctx, `Request blocked: native compaction could not safely fit the input${calls}. ` +
 		"Your message and results are saved. Do not repeat tool calls. Try /compact, use a larger context model, or branch with /tree before this input and send smaller parts.");
 	ctx.abort();
+}
+
+// Pi's per-request image budget, as its live request path applies it (absent on older Pi).
+function imageRequestBudget(ctx: ExtensionContext): number | undefined {
+	try {
+		const manager = SettingsManager.create(ctx.cwd, undefined, { projectTrusted: ctx.isProjectTrusted?.() ?? false }) as
+			{ getImageRequestBudgetBytes?: () => number };
+		return manager.getImageRequestBudgetBytes?.();
+	} catch {
+		return undefined;
+	}
 }
 
 // getCompactionSettings resolves reserveTokens but drops extension fields.
