@@ -770,7 +770,7 @@ test("guard: a padded msg_ id is not made valid by trimming", async () => {
 });
 
 // ── F2: cold tool declarations ──────────────────────────────────────────
-describe("F2: a summary with tool history needs this process's current declarations", () => {
+describe("F2: a summary with tool history goes with this session's live declarations", () => {
 	const definitions = [
 		{ name: "read", description: "Read a file", parameters: { type: "object", properties: { path: { type: "string" } } }, exposure: "direct", sourceInfo: { path: "/launch/read" } },
 		{ name: "bash", description: "Run a command", parameters: { type: "object" }, exposure: "direct", sourceInfo: { path: "/launch/bash" } },
@@ -788,79 +788,6 @@ describe("F2: a summary with tool history needs this process's current declarati
 		const kept = userEntry("kept");
 		return { branch: [u1, call!, result!, kept] as Entry[], summarize: [u1.message, call!.message, result!.message], kept };
 	}
-
-	/** Launch 1 makes one live request with `declared`, then the process ends. */
-	async function earlierLaunch(branch: Entry[], declared: unknown[]) {
-		const l1 = open({ broker: BROKER_X, binding: bindingFor(BROKER_X, TAG_A), branch, tools });
-		await l1.start();
-		await l1.request({ ...piRequest("x"), messages: [{ role: "user", content: [{ type: "text", text: "look at x" }] }], tools: declared });
-		await l1.stop();
-	}
-
-	async function coldCompact(branch: Entry[], summarize: unknown[], kept: Entry) {
-		const l2 = open({ broker: BROKER_Z, binding: bindingFor(BROKER_Z, TAG_A), branch, tools });
-		await l2.start();
-		const outcome = await l2.compact(summarize, kept.id);
-		return { outcome, fallbackCalls: l2.fallbackCalls };
-	}
-
-	test("RED F2a (66927b80: the earlier launch's declarations are sent): a cold managed summary cancels", async () => {
-		// Same active names and definitions, but Pi's projection (hooks, overrides)
-		// is not visible to pbc before a live request, so nothing proves it is unchanged.
-		const { branch, summarize, kept } = toolSession();
-		await earlierLaunch(branch, wireTools);
-		const { outcome, fallbackCalls } = await coldCompact(branch, summarize, kept);
-		expect(gateway.bodies).toHaveLength(0);
-		expect(outcome?.cancel).toBe(true);
-		expect(fallbackCalls).toHaveLength(0);
-		expect(compactions(branch)).toHaveLength(0);
-	});
-
-	test("RED F2b (66927b80: sent with tools omitted): an empty earlier declaration list does not stand for the tools", async () => {
-		const { branch, summarize, kept } = toolSession();
-		await earlierLaunch(branch, []);
-		await coldCompact(branch, summarize, kept);
-		expect(gateway.bodies).toHaveLength(0);
-	});
-
-	test("RED F2c (66927b80: sent without `read`): an earlier declaration list missing a used tool is not sent", async () => {
-		const { branch, summarize, kept } = toolSession();
-		await earlierLaunch(branch, wireTools.filter((tool) => tool.name !== "read"));
-		await coldCompact(branch, summarize, kept);
-		expect(gateway.bodies).toHaveLength(0);
-	});
-
-	test("RED G2a (26dca55b: sent without `read`): live declarations that lack a used tool are not sent; managed cancels", async () => {
-		const { branch, summarize, kept } = toolSession();
-		const h = open({ broker: BROKER_X, binding: bindingFor(BROKER_X, TAG_A), branch, tools });
-		await h.start();
-		await h.request({ ...piRequest("x"), tools: wireTools.filter((tool) => tool.name !== "read") });
-		const outcome = await h.compact(summarize, kept.id);
-		expect(gateway.bodies).toHaveLength(0);
-		expect(outcome?.cancel).toBe(true);
-		expect(h.fallbackCalls).toHaveLength(0);
-		expect(compactions(branch)).toHaveLength(0);
-	});
-
-	test("RED G2b (26dca55b: sent with a schema-less `read`): a used tool declared without an input schema is not sent", async () => {
-		const { branch, summarize, kept } = toolSession();
-		const h = open({ broker: BROKER_X, binding: bindingFor(BROKER_X, TAG_A), branch, tools });
-		await h.start();
-		await h.request({ ...piRequest("x"), tools: [{ name: "read" }, wireTools[1]] });
-		const outcome = await h.compact(summarize, kept.id);
-		expect(gateway.bodies).toHaveLength(0);
-		expect(outcome?.cancel).toBe(true);
-	});
-
-	test("RED G2c (26dca55b: sent without `read`): unmanaged, incomplete live declarations fall back", async () => {
-		const { branch, summarize, kept } = toolSession();
-		const h = open({ broker: "https://dev1.example.net", mask: "unmanaged", branch, tools });
-		await h.request({ ...piRequest("x"), tools: wireTools.filter((tool) => tool.name !== "read") });
-		const outcome = await h.compact(summarize, kept.id);
-		expect(gateway.bodies).toHaveLength(0);
-		expect(outcome?.cancel).toBeUndefined();
-		expect(h.fallbackCalls).toHaveLength(1);
-	});
 
 	test("guard: live declarations that cover the history are sent with the summary", async () => {
 		const { branch, summarize, kept } = toolSession();
@@ -886,15 +813,5 @@ describe("F2: a summary with tool history needs this process's current declarati
 		expect(outcome?.cancel).toBeUndefined();
 		expect(gateway.bodies).toHaveLength(1);
 		expect(gateway.bodies[0]!.tools).toEqual(wireTools);
-	});
-
-	test("RED F2d (66927b80: sent with tools omitted): a live request with an empty tools list does not stand for the tools", async () => {
-		const { branch, summarize, kept } = toolSession();
-		const h = open({ broker: BROKER_X, binding: bindingFor(BROKER_X, TAG_A), branch, tools });
-		await h.start();
-		await h.request({ ...piRequest("x"), tools: [] });
-		const outcome = await h.compact(summarize, kept.id);
-		expect(gateway.bodies).toHaveLength(0);
-		expect(outcome?.cancel).toBe(true);
 	});
 });

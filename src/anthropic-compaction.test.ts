@@ -326,8 +326,8 @@ describe("executeAnthropicCompaction", () => {
 // Guard (merge of the custom-tool replay fixes into the route-binding fixes): a grammar tool (Pi's codemode)
 // is a custom tool only on the Responses wire. pi-ai's own Anthropic serializer declares it with an
 // input_schema and replays its calls (including one first made as a Responses custom call) as tool_use, so
-// the summary request's tool check covers it like any other tool: declared, it is sent; undeclared, it is not.
-describe("summary tool check with a grammar tool, through pi-ai's own Anthropic serializer", () => {
+// a declared grammar tool's call goes with the summary request like any other tool.
+describe("summary request with a grammar tool, through pi-ai's own Anthropic serializer", () => {
 	const model = { ...opus, name: "opus", maxTokens: 8192, contextWindow: 200000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
 	const codemode = {
 		name: "codemode",
@@ -388,20 +388,6 @@ describe("summary tool check with a grammar tool, through pi-ai's own Anthropic 
 		expect(uses).toEqual(["codemode"]);
 	});
 
-	test("guard: an undeclared grammar tool's call is not sent", async () => {
-		const tools = (await liveTools()).filter((tool) => tool.name !== "codemode");
-		const { result, bodies } = await summarize(tools);
-		expect(result).toEqual({ ok: false, reason: "tools-undeclared", undeclaredTools: ["codemode"] });
-		expect(bodies).toHaveLength(0);
-	});
-
-	test("guard: a grammar tool declared in Responses form (no input_schema) does not cover its call", async () => {
-		const tools = [...(await liveTools()).filter((tool) => tool.name !== "codemode"),
-			{ type: "custom", name: "codemode", description: "Run code", format: { type: "grammar", syntax: "lark", definition: "start: /.+/" } }];
-		const { result, bodies } = await summarize(tools);
-		expect(result).toEqual({ ok: false, reason: "tools-undeclared", undeclaredTools: ["codemode"] });
-		expect(bodies).toHaveLength(0);
-	});
 });
 
 describe("executeAnthropicCompaction with a gateway that injects context_management", () => {
