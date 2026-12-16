@@ -126,31 +126,6 @@ export function hasCompactionBeta(payload: Record<string, unknown>): boolean {
 	return Array.isArray(payload.betas) && payload.betas.includes(ANTHROPIC_COMPACTION_BETA);
 }
 
-/**
- * The tool names the payload's history uses (`tool_use` blocks) that its `tools`
- * do not declare with an input schema. Anthropic reads a tool call only against
- * its declaration, so a summary request must declare every tool it shows.
- * Compares wire names on both sides, as pi-ai serializes them.
- */
-export function undeclaredToolUses(payload: AnthropicMessagesPayload): string[] {
-	const declared = new Set<string>();
-	if (Array.isArray(payload.tools)) {
-		for (const tool of payload.tools) {
-			if (isRecord(tool) && isNonEmptyString(tool.name) && isRecord(tool.input_schema)) declared.add(tool.name);
-		}
-	}
-	const missing = new Set<string>();
-	for (const message of payload.messages) {
-		if (!isRecord(message) || !Array.isArray(message.content)) continue;
-		for (const part of message.content) {
-			if (!isRecord(part) || part.type !== "tool_use") continue;
-			const name = typeof part.name === "string" ? part.name : "";
-			if (!declared.has(name)) missing.add(name);
-		}
-	}
-	return [...missing];
-}
-
 /** Turn Pi's serialized request into an on-demand summary request. */
 export function buildCompactionPayload(
 	payload: unknown,
@@ -411,21 +386,9 @@ export function resolveAnthropicReplayDecision(
 		: { ok: true, replay: { entry, block } };
 }
 
-// ── Tool history ────────────────────────────────────────────────────────
-
-/** True when Pi messages hold a tool call or a tool result, which Anthropic reads only with declarations. */
-export function hasToolHistory(messages: readonly AgentMessage[]): boolean {
-	return messages.some((message) => {
-		const record = message as unknown as Record<string, unknown>;
-		if (record.role === "toolResult") return true;
-		return record.role === "assistant" && Array.isArray(record.content) &&
-			record.content.some((part) => isRecord(part) && part.type === "toolCall");
-	});
-}
-
 // ── Summary request ─────────────────────────────────────────────────────
 
-export type AnthropicCompactionFailureReason = "aborted" | "request-failed" | "invalid-response" | "tools-undeclared";
+export type AnthropicCompactionFailureReason = "aborted" | "request-failed" | "invalid-response";
 
 export type AnthropicCompactionResult =
 	| {
@@ -436,7 +399,7 @@ export type AnthropicCompactionResult =
 		model: string;
 		retriedWithoutThinking?: true;
 	}
-	| { ok: false; reason: AnthropicCompactionFailureReason; status?: number; errorMessage?: string; undeclaredTools?: string[] };
+	| { ok: false; reason: AnthropicCompactionFailureReason; status?: number; errorMessage?: string };
 
 export type ExecuteAnthropicCompactionOptions = {
 	model: Model<Api>;
@@ -487,7 +450,6 @@ async function requestAnthropicCompaction(
 	// The payload built for this request, and whether the transport has sent it.
 	let built: AnthropicMessagesPayload | undefined;
 	let sent: AnthropicMessagesPayload | undefined;
-	let undeclared: string[] = [];
 	const captureFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
 		const response = await fetch(input, init);
 		if (built && !sent) {
@@ -518,9 +480,6 @@ async function requestAnthropicCompaction(
 				onPayload: (payload: unknown) => {
 					const next = buildCompactionPayload(payload, { ...options, omitThinking });
 					if (!next) throw new Error("unexpected Anthropic payload shape");
-					// Final check on what would be sent: every tool the history uses is declared.
-					undeclared = undeclaredToolUses(next);
-					if (undeclared.length > 0) throw new Error("summary request would use undeclared tools");
 					sentThinking = isRecord(next.thinking) && (next.thinking.type === "enabled" || next.thinking.type === "adaptive");
 					built = next;
 					return next;
@@ -528,16 +487,12 @@ async function requestAnthropicCompaction(
 			},
 		);
 	} catch (error) {
-		if (undeclared.length > 0 && !sent) return { result: { ok: false, reason: "tools-undeclared", undeclaredTools: undeclared } };
 		if (options.signal?.aborted) return { result: { ok: false, reason: "aborted" } };
 		return {
 			result: { ok: false, reason: "request-failed", errorMessage: error instanceof Error ? error.message : String(error) },
 		};
 	}
 
-	if (undeclared.length > 0 && !sent) {
-		return { result: { ok: false, reason: "tools-undeclared", undeclaredTools: undeclared } };
-	}
 	if (options.signal?.aborted || result.stopReason === "aborted") {
 		return { result: { ok: false, reason: "aborted" } };
 	}
