@@ -75,13 +75,6 @@ export function parseModelSpec(spec: string): ParsedModelSpec | undefined {
 	return { provider, modelId };
 }
 
-function isAbortError(error: unknown): boolean {
-	return (
-		(error instanceof DOMException && error.name === "AbortError") ||
-		(error instanceof Error && (error.name === "AbortError" || error.name === "ABORT_ERR"))
-	);
-}
-
 function toErrorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
@@ -179,7 +172,9 @@ export async function runNativeFallbackCompaction(args: {
 			...(viaCurrentModel ? { viaCurrentModel: true as const } : {}),
 		};
 	} catch (error) {
-		if (event.signal.aborted || isAbortError(error)) {
+		// Only Pi's own signal marks an intentional stop. An abort-shaped error with the signal still live is a failure
+		// of the call, not a stop: it is a compact-failed, so the caller reports it instead of cancelling silently.
+		if (event.signal.aborted) {
 			return { ok: false, reason: "aborted", modelSpec };
 		}
 		return { ok: false, reason: "compact-failed", modelSpec, errorMessage: toErrorMessage(error) };
