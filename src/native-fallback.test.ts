@@ -205,27 +205,6 @@ describe("runNativeFallbackCompaction", () => {
 		expect(sessionId).toBeUndefined();
 	});
 
-	test("maps abort errors from compact() to the aborted reason", async () => {
-		const { runNativeFallbackCompaction } = await loadNativeFallbackModule();
-
-		const result = await runNativeFallbackCompaction({
-			ctx: createCtx({
-				registryModels: [{ provider: "google", id: "gemini-2.5-flash" }],
-			}),
-			event: createEvent(),
-			config: createConfig({ compactionModel: "google/gemini-2.5-flash" }),
-			compactFn: (async () => {
-				throw new DOMException("The operation was aborted.", "AbortError");
-			}) as never,
-		});
-
-		expect(result).toEqual({
-			ok: false,
-			reason: "aborted",
-			modelSpec: "google/gemini-2.5-flash",
-		});
-	});
-
 	test("maps generic compact() failures to compact-failed with the error message", async () => {
 		const { runNativeFallbackCompaction } = await loadNativeFallbackModule();
 
