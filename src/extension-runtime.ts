@@ -22,7 +22,6 @@ import {
 	executeAnthropicCompaction,
 	getAnthropicTools,
 	hasCompactionBeta,
-	hasToolHistory,
 	isAnthropicCompactionBlock,
 	isAnthropicMessagesPayload,
 	isContextManagementConflict,
@@ -924,7 +923,7 @@ async function runAnthropicCompact(
 	dependencies: ExtensionRuntimeDependencies,
 	state: RuntimeState,
 	omitPriorReplay = false,
-): Promise<ResponsesCompactOutcome> {
+): Promise<Exclude<ResponsesCompactOutcome, { outcome: "blocked" }>> {
 	const branchEntries = ctx.sessionManager.getBranch();
 	// Whether a summary request was sent (the transport got a response), and whether it carried the beta.
 	let sentRequest = false;
@@ -986,23 +985,10 @@ async function runAnthropicCompact(
 		Object.entries(auth.headers ?? {}).filter((header): header is [string, string] => header[1] !== null),
 	);
 
-	// Anthropic reads tool_use history only with declarations, and they must be
-	// the ones Pi projects now. Pi exposes them only through a live request, so
-	// only this session's latest request in this process counts; a copy from an
-	// earlier process can be stale or incomplete. Without current, non-empty
-	// declarations a history with tool calls is not sent: a managed launch cancels
-	// (the launcher's guard then declines), an ordinary install falls back. The
-	// summary request itself is checked once more, as serialized: every tool its
-	// history uses must be declared with an input schema (executeAnthropicCompaction).
+	// This session's latest live declarations in this process, when Pi has made a
+	// request: they go with the summary request when its payload has no tools of its own.
 	const live = getAnthropicTools(identity.model, getSessionId(ctx));
 	const tools = isToolDeclarationList(live) ? live : undefined;
-	if (!tools && hasToolHistory(messages)) {
-		const reason = live === undefined ? "no-live-declarations" : "invalid-declarations";
-		writeDebugArtifact("compaction-event", { event: "session_before_compact.anthropic-tools-unavailable", reason, ...identity }, config, ctx);
-		notifyWarning(ctx, `Anthropic server compaction skipped: this history has tool calls and no current tool declarations (${reason}); send a message first`);
-		summarizeDecision("declined", "tools-unavailable", identity);
-		return route.binding ? { outcome: "blocked" } : { outcome: "failed", failure: { reason: "tools-unavailable" } };
-	}
 
 	let inserted: boolean | undefined;
 	const result = await dependencies.executeAnthropicCompaction({
@@ -1025,18 +1011,6 @@ async function runAnthropicCompact(
 			sentBeta = hasCompactionBeta(payload);
 		},
 	});
-	if (!result.ok && result.reason === "tools-undeclared") {
-		// Nothing was sent: the live declarations do not cover the summarized history.
-		writeDebugArtifact(
-			"compaction-event",
-			{ event: "session_before_compact.anthropic-tools-undeclared", undeclaredTools: result.undeclaredTools, ...identity },
-			config,
-			ctx,
-		);
-		notifyWarning(ctx, "Anthropic server compaction skipped: the current tool declarations do not cover every tool this history uses");
-		summarizeDecision("declined", "tools-undeclared", identity);
-		return route.binding ? { outcome: "blocked" } : { outcome: "failed", failure: { reason: "tools-undeclared" } };
-	}
 	if (omitPriorReplay) {
 		summarizeDecision("declined", "omitted", identity);
 	} else if (!resolution?.ok) {
@@ -1207,7 +1181,7 @@ async function handleSessionBeforeCompact(
 		if (anthropicOutcome.outcome === "success") {
 			return { compaction: anthropicOutcome.compaction };
 		}
-		if (anthropicOutcome.outcome === "aborted" || anthropicOutcome.outcome === "blocked") {
+		if (anthropicOutcome.outcome === "aborted") {
 			return { cancel: true };
 		}
 		nativeFailure = anthropicOutcome.failure;
