@@ -8,6 +8,7 @@ import {
 	parseAnthropicCompactionResponse,
 } from "./anthropic-compaction";
 import { registerExtensionRuntime } from "./extension-runtime";
+import { cloneMessages, testEvents } from "../test/credential-guard-events";
 import {
 	ANTHROPIC_COMPACTION_STRATEGY,
 	DEFAULT_EXTENSION_CONFIG,
@@ -141,6 +142,7 @@ function harness(anthropicResult: Record<string, unknown> = { ok: true, block: B
 		{
 			on: (name: string, handler: Handler) => handlers.set(name, handler),
 			getThinkingLevel: () => "high",
+			events: testEvents(cloneMessages),
 			appendEntry: (customType: string, data: unknown) => appended.push({ customType, data }),
 		} as never,
 		{

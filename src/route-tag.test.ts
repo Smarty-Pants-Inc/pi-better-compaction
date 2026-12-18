@@ -23,6 +23,7 @@ import * as compaction from "./anthropic-compaction";
 import { ANTHROPIC_COMPACTION_BETA, clearAnthropicTools, executeAnthropicCompaction } from "./anthropic-compaction";
 import { redactValue } from "./debug";
 import { registerExtensionRuntime } from "./extension-runtime";
+import { cloneMessages, testEvents } from "../test/credential-guard-events";
 import { ANTHROPIC_COMPACTION_STRATEGY, DEFAULT_EXTENSION_CONFIG, createNativeCompactionDetails } from "./types";
 import { COMPACTION_SUMMARY_PREFIX as PI_PREFIX, COMPACTION_SUMMARY_SUFFIX as PI_SUFFIX } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/messages.js";
 
@@ -185,6 +186,7 @@ function launch(options: {
 	const pi: Record<string, unknown> = {
 		on: (name: string, handler: Handler) => { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
 		getThinkingLevel: () => "high",
+		events: testEvents(cloneMessages),
 		appendEntry: (customType: string, data: unknown) => options.branch.push({ type: "custom", id: `x${++ids}`, customType, data: structuredClone(data) }),
 	};
 	if (options.tools) {

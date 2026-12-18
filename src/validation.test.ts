@@ -3,6 +3,7 @@ import type { ThinkingContent } from "@earendil-works/pi-ai";
 import { convertResponsesMessages } from "@earendil-works/pi-ai/api/openai-responses-shared";
 import { buildSessionContext, convertToLlm, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { registerExtensionRuntime } from "./extension-runtime";
+import { maskingEmit } from "../test/credential-guard-events";
 import { inputLimit, refusedBeforeOutput } from "./fitting-prefix";
 import { clearRequestContextCache } from "./request-context-cache";
 import {
@@ -330,7 +331,7 @@ async function loadHookHarness(options: HookHarnessOptions = {}): Promise<{
 	const offers = new Map<string, (data: unknown) => void>();
 	registerExtensionRuntime(
 		{
-			events: { on: (name: string, handle: (data: unknown) => void) => offers.set(name, handle) },
+			events: { on: (name: string, handle: (data: unknown) => void) => offers.set(name, handle), emit: maskingEmit() },
 			on: (eventName: string, handler: HookHandler) => {
 				handlers.set(eventName, handler);
 			},

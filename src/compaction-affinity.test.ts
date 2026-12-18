@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { buildSessionContext } from "@earendil-works/pi-coding-agent";
 import { buildAffinityRetiredSessionMessages, buildAffinitySafePayload, canUseAffinityPlainSummary, COMPACTION_AFFINITY_RETIRED_ENTRY, isAffinityRebuildComplete, isCompactionAffinityMissing } from "./compaction-affinity";
 import { registerExtensionRuntime } from "./extension-runtime";
+import { cloneMessages, testEvents } from "../test/credential-guard-events";
 import { acceptStoppedReplyProjection, clearStoppedReplyProjection, serializeMessagesToResponsesInput } from "./serializer";
 import { DEFAULT_EXTENSION_CONFIG, NATIVE_COMPACTION_FALLBACK_SUMMARY, NATIVE_COMPACTION_STRATEGY, NATIVE_COMPACTION_STRATEGY_V2, createNativeCompactionDetails } from "./types";
 
@@ -123,6 +124,7 @@ function harness(recompact = true, compactionVersion: "v1" | "v2" = "v2", curren
 	registerExtensionRuntime(
 		{
 			on: (name: string, handler: Handler) => handlers.set(name, handler),
+			events: testEvents(cloneMessages),
 			appendEntry: () => {
 				throw new Error("turn_end boundary results are available");
 			},
