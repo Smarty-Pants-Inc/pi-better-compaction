@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { computeRouteTag } from "../src/route-binding";
@@ -10,11 +10,14 @@ interface MessagesRequest {
 	messages: { content: unknown[] }[];
 }
 
+const testTimeoutMs = 30_000;
+const childTimeoutMs = testTimeoutMs - 10_000; // Leave time to report failures and clean up.
+
 // A model can return a tool_use that was never advertised. Pi records both the
 // attempt and its error. Neither should prevent the next native checkpoint.
 test("managed Anthropic auto-compaction includes a rejected, never-declared tool call", async () => {
-	const dir = await mkdtemp(join(tmpdir(), "pi-unknown-tool-"));
 	const unknown = "mcp__example__finish";
+	const notFound = `Tool ${unknown} not found`;
 	const model = "claude-opus-5-5";
 	const requests: MessagesRequest[] = [];
 	const server = Bun.serve({
@@ -40,7 +43,9 @@ test("managed Anthropic auto-compaction includes a rejected, never-declared tool
 				{ headers: { "content-type": "text/event-stream" } });
 		},
 	});
+	let dir: string | undefined;
 	try {
+		dir = await mkdtemp(join(tmpdir(), "pi-unknown-tool-"));
 		const broker = `http://127.0.0.1:${server.port}`;
 		const provider = "local-test", api = "anthropic-messages", key = "fixture";
 		const tag = computeRouteTag({ key, provider, protocol: "messages", baseUrl: broker });
@@ -56,30 +61,38 @@ test("managed Anthropic auto-compaction includes a rejected, never-declared tool
 			export default pi => register(pi, undefined, ${JSON.stringify(binding)});`);
 		// A separate Pi process exercises the actual serializer, extension hooks,
 		// threshold and session writer, independent of the suite's module mocks.
-		const session = join(dir, "session.jsonl");
+		// Keep the session trace separate from the disposable home and caches.
+		const session = join(await mkdtemp(join(tmpdir(), "pi-session-")), "session.jsonl");
 		const pi = Bun.spawn(["node", resolve(import.meta.dir, "../node_modules/.bin/pi"), "--offline", "--no-extensions",
 			"-e", extension, "--provider", provider, "--model", model, "--tools", "read", "--session", session, "-p", "Finish the task."], {
 			cwd: dir, env: { PATH: process.env.PATH, HOME: dir, TMPDIR: dir, PI_CODING_AGENT_DIR: dir },
-			stdin: "ignore", stdout: "ignore", stderr: "inherit", timeout: 20000,
+			stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: childTimeoutMs,
 		});
-		expect(await pi.exited).toBe(0);
+		const [exitCode, stdout, stderr] = await Promise.all([
+			pi.exited, new Response(pi.stdout).text(), new Response(pi.stderr).text(),
+		]);
+		const diagnostics = `Pi stdout tail: ${stdout.slice(-1000)}\nPi stderr tail: ${stderr.slice(-1000)}`;
+		expect(exitCode, diagnostics).toBe(0);
 
 		const entries = (await readFile(session, "utf8")).trim().split("\n").map(line => JSON.parse(line));
 		expect(entries.find(e => e.message?.role === "toolResult")?.message).toMatchObject({
-			toolName: unknown, isError: true, content: [{ type: "text", text: `Tool ${unknown} not found` }],
+			toolName: unknown, isError: true, content: [{ type: "text", text: notFound }],
 		});
 		const names = requests[0].tools.map(tool => tool.name);
 		expect(names).toContain("read");
 		expect(names).not.toContain(unknown);
 		const summaries = requests.filter(r => r.compaction);
-		expect(summaries).toHaveLength(1);
+		expect(summaries, diagnostics).toHaveLength(1);
 		const [summary] = summaries;
 		expect(summary.tools.map(tool => tool.name)).toEqual(names);
 		const history = summary.messages.flatMap(message => message.content);
 		expect(history).toContainEqual(expect.objectContaining({ type: "tool_use", id: "toolu_attempt", name: unknown }));
-		expect(history).toContainEqual(expect.objectContaining({ type: "tool_result", tool_use_id: "toolu_attempt", is_error: true }));
+		expect(history).toContainEqual(expect.objectContaining({
+			type: "tool_result", tool_use_id: "toolu_attempt", is_error: true, content: notFound,
+		}));
 		expect(entries.find(e => e.type === "compaction")?.details).toMatchObject({ strategy: "anthropic-native-compact-v1", baseUrl: tag });
 	} finally {
 		server.stop(true);
+		if (dir) await rm(dir, { recursive: true, force: true });
 	}
-}, 30000);
+}, testTimeoutMs);
