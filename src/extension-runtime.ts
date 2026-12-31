@@ -11,7 +11,8 @@ import type {
 	TurnEndEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { SettingsManager } from "@earendil-works/pi-coding-agent";
-import type { Message, OpenAIResponsesCompat } from "@earendil-works/pi-ai";
+import { isDeepStrictEqual } from "node:util";
+import { getCurrentSystemMessage, type Message, type OpenAIResponsesCompat } from "@earendil-works/pi-ai";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import {
 	ANTHROPIC_BLOCK_REJECTED_ENTRY,
@@ -498,7 +499,10 @@ async function runResponsesV2Compact(
 			const compat = runtime.currentModel.compat as OpenAIResponsesCompat | undefined;
 			const tail = serializeNativeReplayTail({
 				model: runtime.currentModel, branchEntries, compactionEntry: entry, grammarTools, stoppedReplies,
-				sectionUpdates: !!inline && compat?.supportsMidConvoSystemMessages === true, messageStarts: starts,
+				// The request may already carry all updates in its head, even on a capable model.
+				sectionUpdates: compat?.supportsMidConvoSystemMessages === true &&
+					inline?.history.some(item => (item as { role?: unknown })?.role === "developer"),
+				messageStarts: starts,
 			});
 			// The checkpoint's boundary or first kept entry is gone: never send an unverifiable inline history.
 			if (!tail) {
@@ -1874,6 +1878,30 @@ export function registerExtensionRuntime(
 				typeof item.output !== "string") return message;
 			return { ...message, content: [{ type: "text" as const, text: item.output }] };
 		}) };
+	});
+	// Responses renders tool changes as extra developer notices and additional_tools,
+	// not just section patches. Let Pi resolve the journal's current declarations and
+	// sections into one head before rendering. Never promote an injected instruction
+	// or relax the provider hook's identity, history or opaque-window checks.
+	pi.on("context_with_system", (event, ctx) => {
+		const model = ctx.model;
+		if (model?.api !== "openai-responses" || event.messages[0]?.role !== "system" ||
+			event.messages[1]?.role !== "compactionSummary") return;
+		const systems = event.messages.filter(message => message.role === "system");
+		if (!systems.some((message, i) => i > 0 && (message.toolsAdded?.length || message.toolsRemoved?.length))) return;
+		const { config } = dependencies.loadExtensionConfig();
+		if (!config.enabled || !config.responsesCompactApis.includes(model.api)) return;
+		const branch = ctx.sessionManager.getBranch();
+		const cut = resolveLatestNativeCompactionEntry(branch, {
+			provider: model.provider, api: model.api, model: model.id, baseUrl: normalizeBaseUrl(model.baseUrl),
+		});
+		if (!cut.ok || cut.entry.details.strategy !== NATIVE_COMPACTION_STRATEGY_V2 ||
+			cut.entry.summary !== event.messages[1].summary || !isDeepStrictEqual(systems[0], cut.entry.systemMessage)) return;
+		const updates = branch.slice(cut.index + 1).flatMap(entry =>
+			entry.type === "message" && entry.message.role === "system" ? [entry.message] : []);
+		if (updates.some(message => message.content !== "") || !isDeepStrictEqual(systems.slice(1), updates)) return;
+		const head = getCurrentSystemMessage(systems);
+		if (head) return { messages: [head, ...event.messages.filter(message => message.role !== "system")] };
 	});
 	pi.on("before_provider_request", (event, ctx) => {
 		// Any new request, including a queued follow-up, already serves as the resend.
