@@ -1,5 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import type { ThinkingContent } from "@earendil-works/pi-ai";
+import { getToolStateChanges, toToolDeclaration, Type, type ThinkingContent, type Tool } from "@earendil-works/pi-ai";
+import { stream as streamResponses } from "@earendil-works/pi-ai/api/openai-responses";
 import { convertResponsesMessages } from "@earendil-works/pi-ai/api/openai-responses-shared";
 import { buildSessionContext, convertToLlm, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { registerExtensionRuntime } from "./extension-runtime";
@@ -314,6 +315,7 @@ function createContext(args: {
 async function loadHookHarness(options: HookHarnessOptions = {}): Promise<{
 	offers: Map<string, (data: unknown) => void>;
 	context: HookHandler;
+	contextWithSystem?: HookHandler;
 	sessionBeforeCompact: HookHandler;
 	beforeProviderRequest: HookHandler;
 	compactCalls: Array<Record<string, unknown>>;
@@ -393,6 +395,7 @@ async function loadHookHarness(options: HookHarnessOptions = {}): Promise<{
 		offers,
 		sessionShutdown: handlers.get("session_shutdown")!,
 		context: handlers.get("context")!,
+		contextWithSystem: handlers.get("context_with_system"),
 		sessionBeforeCompact,
 		beforeProviderRequest,
 		compactCalls,
@@ -950,6 +953,75 @@ for (const strategy of [NATIVE_COMPACTION_STRATEGY, NATIVE_COMPACTION_STRATEGY_V
 		await replay();
 	});
 }
+
+const readTool = toToolDeclaration({ name: "read", description: "Read a file", parameters: Type.Object({}) });
+const listTool = toToolDeclaration({ name: "list", description: "List files", parameters: Type.Object({}) });
+
+async function replayToolChange(previous: Tool[], current: Tool[], mismatch?: "section" | "user") {
+	const model = {
+		...defaultModel, compat: { supportsMidConvoSystemMessages: true, supportsAdditionalTools: true },
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	};
+	const kept = createUserEntry("kept", "Already compacted");
+	const window = [
+		{ role: "user", content: [{ type: "input_text", text: "Saved question" }] },
+		{ type: "compaction", id: "cmp_saved", encrypted_content: "opaque" },
+	];
+	const checkpoint = {
+		...createCompactionEntry({ id: "checkpoint", firstKeptEntryId: kept.id, compactedWindow: window }),
+		systemMessage: { role: "system", content: "Base", sections: { rules: "Old rules" }, toolsAdded: previous, timestamp: 1 },
+	};
+	checkpoint.details!.strategy = NATIVE_COMPACTION_STRATEGY_V2;
+	const update = {
+		role: "system", content: "", sections: { rules: "Current rules" }, timestamp: 2,
+		...getToolStateChanges(previous, current),
+	};
+	const question = createUserEntry("prior", "Prior question");
+	const answer = createAssistantEntry("answer", [createTextBlock("Prior answer", "final_answer")]);
+	const fresh = createUserEntry("fresh", "Continue");
+	const branch = [
+		kept, checkpoint, question, answer,
+		{ type: "message", id: "update", timestamp: nextTimestamp(), message: update }, fresh,
+	];
+	const { messages } = buildSessionContext(
+		branch.map((entry, i) => ({ ...entry, parentId: branch[i - 1]?.id ?? null })) as never,
+	);
+	// Change only the outgoing context, never the saved branch.
+	if (mismatch === "section") messages[messages.length - 2] = { ...update, role: "system", sections: { rules: "Not saved" } };
+	if (mismatch === "user") messages[messages.length - 1] = { role: "user", content: "Not saved", timestamp: 3 };
+
+	const { contextWithSystem, beforeProviderRequest } = await loadHookHarness();
+	const controller = new AbortController();
+	const ctx = { ...createContext({ model, branchEntries: branch }), abort: () => controller.abort() };
+	const context = await contextWithSystem?.({ messages }, ctx) as { messages: typeof messages } | undefined;
+	const requests: { tools: unknown[]; input: unknown[] }[] = [];
+	const result = await streamResponses(model as never, { messages: convertToLlm(context?.messages ?? messages) }, {
+		apiKey: "fixture", signal: controller.signal,
+		onPayload: payload => beforeProviderRequest({ payload }, ctx),
+		fetch: async (_, init) => {
+			requests.push(JSON.parse(String(init?.body)));
+			const done = { type: "response.completed", response: { status: "completed", output: [] } };
+			return new Response(`data: ${JSON.stringify(done)}\n\n`, { headers: { "content-type": "text/event-stream" } });
+		},
+	}).result();
+	if (mismatch) {
+		expect(controller.signal.aborted).toBe(true);
+		expect(requests).toHaveLength(0);
+		return;
+	}
+	expect(result.stopReason).toBe("stop");
+	expect(requests).toHaveLength(1);
+	const tail = piResponsesInput([question, answer, fresh].map(toReplayMessage));
+	expect(requests[0].tools).toEqual(current.map(tool => ({ type: "function", ...tool })));
+	expect(requests[0].input).toEqual([{ role: "developer", content: "Base\n\nCurrent rules" }, ...window, ...tail]);
+}
+
+test("native replay after a tool is added", () => replayToolChange([readTool], [readTool, listTool]));
+test("native replay after a tool is removed", () => replayToolChange([readTool, listTool], [readTool]));
+test("native replay after a tool description changes", () =>
+	replayToolChange([readTool], [{ ...readTool, description: "Read a text file" }]));
+test.each(["section", "user"] as const)("native replay refuses an unsaved %s change alongside a tool change", mismatch =>
+	replayToolChange([readTool], [readTool, listTool], mismatch));
 
 test("native replay honors Pi's omission of a truncated reply without accepting altered history", async () => {
 	const kept = createUserEntry("kept", "Original question");
